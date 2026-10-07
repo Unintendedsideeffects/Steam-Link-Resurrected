@@ -1,0 +1,76 @@
+--- a/plugins/bluetooth_proxy/ble_scanner.cpp
++++ b/plugins/bluetooth_proxy/ble_scanner.cpp
+@@ -12,6 +12,8 @@
+ #include <unistd.h>
+ #include <pthread.h>
+ #include <stdexcept>
++#include <atomic>
++#include <new>
+ 
+ #define LOG_PREFIX "[ble-scanner] "
+ 
+@@ -25,7 +27,7 @@
+     void *user_data;
+     bool running;
+     pthread_t event_thread;
+-    bool stop_requested;
++    std::atomic<bool> stop_requested;
+ };
+ 
+ /* -----------------------------------------------------------------
+@@ -135,7 +137,7 @@
+  * ----------------------------------------------------------------- */
+ 
+ ble_scanner_t *ble_scanner_init(ble_advert_callback_t callback, void *user_data) {
+-    ble_scanner_t *scanner = (ble_scanner_t *)calloc(1, sizeof(ble_scanner_t));
++    ble_scanner_t *scanner = new (std::nothrow) ble_scanner_t();
+     if (!scanner) {
+         fprintf(stderr, LOG_PREFIX "Failed to allocate scanner\n");
+         return NULL;
+@@ -175,7 +177,7 @@
+         scanner->transport = BLEPP::create_client_transport();
+         if (!scanner->transport) {
+             fprintf(stderr, LOG_PREFIX "Failed to create BLE transport (no BlueZ or Nimble support)\n");
+-            free(scanner);
++            delete scanner;
+             return NULL;
+         }
+ 
+@@ -190,7 +192,7 @@
+         if (scanner->transport) {
+             delete scanner->transport;
+         }
+-        free(scanner);
++        delete scanner;
+         return NULL;
+     }
+ 
+@@ -248,15 +250,17 @@
+     /* Signal thread to stop */
+     scanner->stop_requested = true;
+ 
++    /* Join the sole HCI event reader BEFORE sending scan-disable commands.
++     * Both operations otherwise read the same socket, stealing command
++     * completion events and producing false timeouts during GATT pauses. */
++    pthread_join(scanner->event_thread, NULL);
++
+     /* Stop BLE scanner */
+     try {
+         scanner->scanner->stop();
+     } catch (const std::exception &e) {
+         fprintf(stderr, LOG_PREFIX "Error stopping BLE scanner: %s\n", e.what());
+     }
+-
+-    /* Wait for thread to finish */
+-    pthread_join(scanner->event_thread, NULL);
+ 
+     scanner->running = false;
+ 
+@@ -285,6 +289,6 @@
+         delete scanner->transport;
+     }
+ 
+-    free(scanner);
++    delete scanner;
+     printf(LOG_PREFIX "Scanner freed\n");
+ }

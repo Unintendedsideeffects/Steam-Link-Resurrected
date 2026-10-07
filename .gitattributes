@@ -1,0 +1,2 @@
+# Unified diff context contains intentional whitespace prefixes.
+patches/*.patch -whitespace

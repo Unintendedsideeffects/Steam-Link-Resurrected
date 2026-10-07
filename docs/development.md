@@ -94,3 +94,29 @@ scripts/build-ble-proxy.sh
 file steamlink/overlay/mnt/config/ble-proxy/esphome-linux
 sha256sum steamlink/overlay/mnt/config/ble-proxy/esphome-linux
 ```
+
+## BLE scan and MQTT availability regression checks
+
+The scan reader must exit before a scan-disable command reads from the same
+HCI socket. The stop flag is atomic. A new transport disables residual
+controller scanning before setting scan parameters.
+
+- `esphome-linux-scan-command-race.patch`: correct stop/join ordering.
+- `libblepp-scan-state.patch`: clear controller scan state before configuration.
+
+`python3 scripts/test-scan-command-race.py` fetches the pinned source, applies
+existing patches, and compiles a mocked transport regression. It demonstrates
+unsafe overlap in the original code and verifies the corrected ordering.
+For an existing pre-fix patched source directory, set `STEAMLINK_SCANNER_SOURCE`
+to its `plugins/bluetooth_proxy` directory to run without network access.
+
+`python3 scripts/test-device-status-mqtt.py` verifies the optional reporter.
+See [native MQTT setup](../optional/device-status/README.md) for its build and
+add-on provisioning commands. The optional ARM binary is covered by the
+artifact checksum manifest.
+
+Live validation on 2026-10-07: forced reporter suspension caused HA connectivity
+OFF and status unavailable within 40 seconds. Five Kitchen scan stop/start
+cycles produced no additional scan errors or proxy restart. Patched binaries
+were hash verified on Office, Kitchen, and Guest, and all received BLE packets.
+These checks do not establish the cause of the earlier LAN disappearances.

@@ -136,3 +136,16 @@ When troubleshooting a misbehaving service on the Steam Link, check the persiste
 - `/mnt/config/log/setup-httpd.log` and `/mnt/config/log/setup-wifi.log`: Diagnostic logs from the setup AP web server and ConnMan tethering.
 - `/mnt/config/log/boot-watchdog.log`: Ethernet link watchdog events and factory reset triggers.
 - `/mnt/config/log/steamlink-diagnostics.log`: Comprehensive system snapshots (CPU, memory, kernel dmesg, USB topology) if `ENABLE_DIAGNOSTICS=1`.
+
+## BLE scan recovery and truthful availability
+
+The BLE supervisor restarts the proxy after a newly logged scanner failure,
+with a recovery cooldown. It does not restart solely because reception is quiet.
+Keep executable backups outside `/etc/init.d/startup`: the firmware executes
+files matching its startup glob, including suffixes such as `.before-*`.
+
+Use the MQTT connectivity binary sensor for device online/offline state. Native
+status entities expire after 60 seconds without heartbeats. A scanning enable
+switch only expresses the requested scanning setting. When upgrading the
+legacy event-only reporter, clear its retained status payload so HA cannot
+replay an old online sample as fresh state.

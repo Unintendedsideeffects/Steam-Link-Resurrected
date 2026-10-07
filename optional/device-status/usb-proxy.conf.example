@@ -1,0 +1,5 @@
+# Device-local MQTT settings for steamlink-device-status.
+MQTT_HOST=192.0.2.10
+MQTT_PORT=1883
+MQTT_USER=replace-me
+MQTT_PASSWORD=replace-me

@@ -8,7 +8,7 @@ This repository builds a FAT32 USB bootstrap drive that provisions a Valve Steam
 - **Wi-Fi Uplink Watchdog** providing automatic connection recovery and rate-limited reboot escalation
 - **Device-local hostname configuration** and network setup web portal (`192.168.42.1`)
 - **Power management overrides** disabling the firmware's idle and interactive suspend timers
-- Optional native MQTT device status reporter
+- Optional [native MQTT device status reporter](optional/device-status/README.md) with Last Will, periodic heartbeat, and standard Home Assistant connectivity/availability
 
 Standard Steam Link streaming features remain functional alongside these background services.
 

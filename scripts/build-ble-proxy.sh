@@ -59,6 +59,8 @@ git -C "$SRC" apply "$ROOT/patches/esphome-linux-gatt-scan-coordination.patch"
 git -C "$SRC" apply "$ROOT/patches/esphome-linux-gatt-timeout.patch"
 git -C "$SRC" apply "$ROOT/patches/esphome-linux-2026.7.3.patch"
 
+git -C "$SRC" apply "$ROOT/patches/esphome-linux-scan-command-race.patch"
+
 # NimBLE: the upstream helper builds this library inside the atbm tree.
 ATBM="$SRC/nimble/atbm-wifi"
 clone_at "$ATBM_REPO" "$ATBM_COMMIT" "$ATBM"
@@ -86,6 +88,7 @@ clone_at "$LIBBLE_REPO" "$LIBBLE_TAG" "$LIBBLE"
 git -C "$LIBBLE" apply "$ROOT/patches/libblepp-static.patch"
 git -C "$LIBBLE" apply "$ROOT/patches/libblepp-address-type.patch"
 git -C "$LIBBLE" apply "$ROOT/patches/libblepp-address-type-getadv.patch"
+git -C "$LIBBLE" apply "$ROOT/patches/libblepp-scan-state.patch"
 cmake -S "$LIBBLE" -B "$LIBBLE/build-arm-static" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_SYSTEM_NAME=Linux \

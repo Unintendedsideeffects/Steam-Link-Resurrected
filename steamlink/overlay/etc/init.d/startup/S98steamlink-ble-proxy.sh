@@ -37,8 +37,21 @@ proxy_is_healthy() {
 }
 
 log_rotation_worker() {
+    # Recover new explicit scan failures; quiet BLE traffic is not a fault.
+    PREV_FAILURES=$(grep -c -E 'Failed to start BLE scanner|Failed to resume BLE scanning after GATT' "$LOG" 2>/dev/null || true)
+    : "${PREV_FAILURES:=0}"
     while true; do
-        sleep 300
+        sleep 10
+        FAILURES=$(grep -c -E 'Failed to start BLE scanner|Failed to resume BLE scanning after GATT' "$LOG" 2>/dev/null || true)
+        : "${FAILURES:=0}"
+        if [ "$FAILURES" -gt "$PREV_FAILURES" ]; then
+            echo "$(date): scanner watchdog detected new scan failure; restarting BLE proxy" >>"$LOG"
+            for SCAN_PID in $(pidof esphome-linux 2>/dev/null); do
+                kill "$SCAN_PID" 2>/dev/null || true
+            done
+            sleep 30
+        fi
+        PREV_FAILURES=$FAILURES
 
         # The proxy keeps the log file open, so rotate with copy-truncate
         # instead of rename; this preserves the writer's file descriptor.

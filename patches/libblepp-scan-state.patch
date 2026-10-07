@@ -1,0 +1,16 @@
+--- a/src/bluez_client_transport.cc
++++ b/src/bluez_client_transport.cc
+@@ -222,6 +222,13 @@
+ 	          << " window=" << params.window_ms << "ms"
+ 	          << " filter_duplicates=" << (int)params.filter_duplicates);
+ 
++	// A new socket does not reset the controller's scan-enable state.
++	// Disable stale scanning before changing parameters (Core spec requires it).
++	if (set_scan_enable(false, false) < 0) {
++		LOG(Error, "Failed to clear controller scan state before configuring");
++		return -1;
++	}
++
+ 	// Set scan parameters
+ 	LOG(Debug, "Setting scan parameters...");
+ 	if (set_scan_parameters(params) < 0) {
