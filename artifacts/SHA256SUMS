@@ -6,4 +6,4 @@ a69f3bc2432e5993a04455fc9e9e838d7e194bfc076f99447287598e53e30f47  steamlink/over
 14f69ea7c89376224ad7dc9fee557e1cc2e408632dac3d6604c120f6b4a51663  steamlink/overlay/mnt/config/usbip/modules/usbip-core.ko
 440055d1c49499a82e4f68c85cc783d4fd820ab7ae1cc5d0e5fd38bb2d5e47ab  steamlink/overlay/mnt/config/usbip/modules/usbip-host.ko
 ff7967b3e6cba6426cfb55c533918a81a0bfade58d55c566576e5d3200745932  steamlink/overlay/mnt/config/usbip/modules/vhci-hcd.ko
-3c8065bc9364bb85dd0fa83b7c59a5917a25298cc14b185cbdc265f52f3740fb  optional/device-status/steamlink-device-status
+60b437be638d81232f2260e2b8af22fe3c0241d87b4c3b58d1054d074f420e40  optional/device-status/steamlink-device-status
