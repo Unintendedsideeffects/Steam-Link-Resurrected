@@ -28,7 +28,14 @@ mkdir -p /mnt/config/log /var/run
     if [ "$SIZE" -ge "$ROTATE_BYTES" ]; then
       mv -f "$VHLOG" "$VHLOG.1" 2>/dev/null || true
     fi
-    "$BIN" -b >>"$VHLOG" 2>&1 &
+    # Optional server config (e.g. IgnoredDevices=3434/042c keeps the
+    # keychron-pixels keypad out of VirtualHere); inert where it is absent.
+    VHCONF=/mnt/config/vhusbd/config.ini
+    if [ -f "$VHCONF" ]; then
+      "$BIN" -b -c "$VHCONF" >>"$VHLOG" 2>&1 &
+    else
+      "$BIN" -b >>"$VHLOG" 2>&1 &
+    fi
     echo $! > "$PIDFILE"
     echo "started vhusbdarmsl pid $(cat "$PIDFILE")"
     while :; do
