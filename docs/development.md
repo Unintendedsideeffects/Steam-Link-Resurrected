@@ -17,6 +17,9 @@ scripts/test-provision-key.sh
 
 # Verify TUI input handling contracts in create-key.sh
 scripts/test-create-key-ui.sh
+
+# Verify signed self-update, rollback, and crash-recovery suite under BusyBox ash
+scripts/test-update.sh
 ```
 
 ---

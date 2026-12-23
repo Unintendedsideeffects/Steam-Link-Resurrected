@@ -40,6 +40,7 @@ The Steam Link root filesystem layout dictates how files persist across reboots:
      - `/mnt/config/ble-proxy/` (ESPHome BLE proxy binary and configuration)
      - `/mnt/config/usbip/` (USB/IP server daemon, helper binaries, modules)
      - `/mnt/config/usb-proxy/` (USB proxy / status reporter configuration)
+     - `/mnt/config/update/` (signed self-updater, CA bundle, release public key, transaction journal, and previous release snapshot)
      - `/mnt/config/log/` (persistent service log directory)
 
 4. **Removable Boot Key (`/dev/sda1` / `/dev/sdb1` / `/dev/block/*`)**:
@@ -73,6 +74,7 @@ The Steam Link startup process is managed by `/etc/init.d/startup.sh`:
    - On the **very first boot** with a newly provisioned USB key, the stock `/etc/init.d/startup/S01config` script copies the USB overlay onto flash. However, `startup.sh`'s initial file glob had already evaluated before the copy took place.
    - To ensure new services start immediately without requiring a second reboot, the overlay provides [`steamlink/overlay/etc/init.d/startup/S99steam`](../steamlink/overlay/etc/init.d/startup/S99steam).
    - [`S99steam`](../steamlink/overlay/etc/init.d/startup/S99steam) acts as a late anchor. If the marker file `/mnt/config/system/overlay_startup_completed.txt` is missing, it explicitly invokes:
+     - `/etc/init.d/startup/S02steamlink-update.sh`
      - `/etc/init.d/startup/S03steamlink-boot-watchdog.sh`
      - `/etc/init.d/startup/S97hidraw-nodes.sh`
      - `/etc/init.d/startup/S97usbip.sh`

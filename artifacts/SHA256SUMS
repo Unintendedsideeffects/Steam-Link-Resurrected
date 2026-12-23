@@ -1,4 +1,4 @@
-b0db27e355381d08c55939b7b0270cf0bba1eeedf681c203a52347234c6272f6  steamlink/overlay/mnt/config/ble-proxy/esphome-linux
+7b3ade183b06935c3cc7072df936c9f0b0c1f418779e17c24e48b9fd55fbe963  steamlink/overlay/mnt/config/ble-proxy/esphome-linux
 08ca8910dc6c5a1d2e62dce6e41977a3a64dda46121b71c5406ec52038f102d8  steamlink/overlay/mnt/config/usbip/bin/usbip
 a69f3bc2432e5993a04455fc9e9e838d7e194bfc076f99447287598e53e30f47  steamlink/overlay/mnt/config/usbip/bin/usbipd
 2014c0217808d3e6467b20eb59e47bf4640d3b4b10182e7f864ae1c6e69b7012  steamlink/overlay/mnt/config/usbip/lib/libsysfs.so.2.0.1
@@ -7,3 +7,4 @@ a69f3bc2432e5993a04455fc9e9e838d7e194bfc076f99447287598e53e30f47  steamlink/over
 440055d1c49499a82e4f68c85cc783d4fd820ab7ae1cc5d0e5fd38bb2d5e47ab  steamlink/overlay/mnt/config/usbip/modules/usbip-host.ko
 ff7967b3e6cba6426cfb55c533918a81a0bfade58d55c566576e5d3200745932  steamlink/overlay/mnt/config/usbip/modules/vhci-hcd.ko
 60b437be638d81232f2260e2b8af22fe3c0241d87b4c3b58d1054d074f420e40  optional/device-status/steamlink-device-status
+e9c7b63ee2623386e9b0a3ee32f499d01a8ea23dc83b8383ddff9f8e749543b7  steamlink/overlay/mnt/config/update/ca-certificates.crt

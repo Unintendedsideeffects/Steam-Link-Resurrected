@@ -15,7 +15,7 @@ mkdir -p /mnt/config/log /var/run
 load_proxy_env() {
     conf=$CONF
     [ -r "$conf" ] || conf=$EXAMPLE
-    for name in LOG_LEVEL BLE_PROXY_VERBOSE ESPHOME_API_VERBOSE; do
+    for name in LOG_LEVEL BLE_PROXY_VERBOSE ESPHOME_API_VERBOSE BLE_SCAN_INTERVAL_MS BLE_SCAN_WINDOW_MS; do
         value=
         [ -r "$conf" ] && value=$(sed -n "s/^$name=//p" "$conf" | head -n 1 | tr -d '\r')
         if [ -n "$value" ]; then

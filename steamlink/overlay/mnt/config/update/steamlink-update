@@ -1,0 +1,1665 @@
+#!/bin/sh
+#
+# Signed self-update with transactional rollback for Steam Link.
+# Target environment: BusyBox v1.24.1 ash, ARMv7, kernel 3.8, no Python/jq.
+#
+# Commands: check | apply | status | rollback | daemon | boot
+
+set -u
+
+# Test-only sandbox overrides (never read from update.conf).
+ROOT=${STEAMLINK_UPDATE_ROOT-}
+if [ -n "$ROOT" ]; then
+    ROOT=${ROOT%/}
+fi
+
+UPDATE_DIR="$ROOT/mnt/config/update"
+CONF="$UPDATE_DIR/update.conf"
+PUBKEY="$UPDATE_DIR/release.pub"
+CA_BUNDLE="$UPDATE_DIR/ca-certificates.crt"
+UPDATER_BIN="$UPDATE_DIR/steamlink-update"
+
+JOURNAL="$UPDATE_DIR/journal"
+STAGE="$UPDATE_DIR/stage"
+PREV="$UPDATE_DIR/prev"
+BAD_RELEASES="$UPDATE_DIR/bad-releases"
+
+CUR_REL_FILE="$UPDATE_DIR/current.release"
+CUR_VER_FILE="$UPDATE_DIR/current.version"
+AVAIL_VER_FILE="$UPDATE_DIR/available.version"
+LAST_CHECK_FILE="$UPDATE_DIR/last_check"
+LAST_RESULT_FILE="$UPDATE_DIR/last_result"
+
+LOG_DIR="$ROOT/mnt/config/log"
+LOG="$LOG_DIR/steamlink-update.log"
+RUN_DIR="$ROOT/var/run"
+ACTION_LOCK="$RUN_DIR/steamlink-update.lock"
+DAEMON_LOCK="$RUN_DIR/steamlink-update-daemon.lock"
+DAEMON_PIDFILE="$RUN_DIR/steamlink-update-daemon.pid"
+
+DEFAULT_BASE_URL="https://github.com/Unintendedsideeffects/Steam-Link-Resurrected/releases/latest/download"
+MIN_EPOCH=1700000000
+MAX_BOOT_ATTEMPTS=3
+CHECK_INTERVAL=86400
+LOG_ROTATE_BYTES=5242880
+
+# Test-only tuning (ignored when ROOT is empty).
+if [ -n "$ROOT" ]; then
+    HEALTH_TIMEOUT=${STEAMLINK_UPDATE_HEALTH_TIMEOUT-300}
+    HEALTH_INTERVAL=${STEAMLINK_UPDATE_HEALTH_INTERVAL-10}
+    STICK_DEVS=${STEAMLINK_UPDATE_STICK_DEVS-"/dev/block/sda1 /dev/block/sdb1 /dev/block/sdb /dev/block/sda /dev/sda1 /dev/sdb1 /dev/sdb /dev/sda"}
+    REBOOT_OVERRIDE=${STEAMLINK_UPDATE_REBOOT_CMD-}
+    CRASH_AT=${STEAMLINK_UPDATE_CRASH_AT-}
+    ALLOW_NON_HTTPS=${STEAMLINK_UPDATE_ALLOW_NON_HTTPS-0}
+    SHELL_BIN=${STEAMLINK_UPDATE_SHELL-}
+    BLE_PROBE_HOLD=${STEAMLINK_UPDATE_BLE_HOLD-2}
+    RESTART_WAIT=${STEAMLINK_UPDATE_RESTART_WAIT-1}
+else
+    HEALTH_TIMEOUT=300
+    HEALTH_INTERVAL=10
+    STICK_DEVS="/dev/block/sda1 /dev/block/sdb1 /dev/block/sdb /dev/block/sda /dev/sda1 /dev/sdb1 /dev/sdb /dev/sda"
+    REBOOT_OVERRIDE=
+    CRASH_AT=
+    ALLOW_NON_HTTPS=0
+    SHELL_BIN=
+    BLE_PROBE_HOLD=2
+    RESTART_WAIT=1
+fi
+
+run_self() {
+    if [ -n "$SHELL_BIN" ]; then
+        $SHELL_BIN "$UPDATER_BIN" "$@"
+    else
+        "$UPDATER_BIN" "$@"
+    fi
+}
+
+# Probe BusyBox 1.24.1 `timeout -t SECS` vs newer `timeout SECS`.
+TIMEOUT_DASH_T=0
+if timeout -t 1 true >/dev/null 2>&1; then
+    TIMEOUT_DASH_T=1
+fi
+
+run_timeout() {
+    _rt_secs=$1
+    shift
+    if [ "$TIMEOUT_DASH_T" = 1 ]; then
+        timeout -t "$_rt_secs" "$@"
+    else
+        timeout "$_rt_secs" "$@"
+    fi
+}
+
+# Test-only deterministic SIGKILL injection at journal steps.
+maybe_crash() {
+    [ -n "$ROOT" ] || return 0
+    [ -n "$CRASH_AT" ] || return 0
+    if [ "$CRASH_AT" = "$1" ]; then
+        kill -9 $$
+    fi
+}
+
+ensure_dirs() {
+    mkdir -p "$UPDATE_DIR" "$LOG_DIR" "$RUN_DIR"
+}
+
+log() {
+    ensure_dirs
+    if [ -f "$LOG" ]; then
+        _sz=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+        case "$_sz" in ''|*[!0-9]*) _sz=0 ;; esac
+        if [ "$_sz" -ge "$LOG_ROTATE_BYTES" ]; then
+            mv -f "$LOG" "$LOG.1" 2>/dev/null || true
+        fi
+    fi
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 0)" "$*" >>"$LOG"
+}
+
+# Read a single config key from update.conf without sourcing it.
+read_conf_key() {
+    [ -r "$CONF" ] || return 0
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" 2>/dev/null | head -n 1 | tr -d '\r'
+}
+
+load_config() {
+    ENABLED=$(read_conf_key ENABLED)
+    [ -n "$ENABLED" ] || ENABLED=1
+    case "$ENABLED" in
+        0|1) ;;
+        *) ENABLED=1 ;;
+    esac
+
+    BASE_URL=$(read_conf_key BASE_URL)
+    [ -n "$BASE_URL" ] || BASE_URL=$DEFAULT_BASE_URL
+    BASE_URL=${BASE_URL%/}
+
+    DELAY_HOURS=$(read_conf_key DELAY_HOURS)
+    [ -n "$DELAY_HOURS" ] || DELAY_HOURS=0
+    case "$DELAY_HOURS" in
+        ''|*[!0-9]*) DELAY_HOURS=0 ;;
+    esac
+}
+
+validate_base_url() {
+    case "$BASE_URL" in
+        https://?*)
+            case "$BASE_URL" in
+                *[[:space:]]*) return 1 ;;
+            esac
+            return 0
+            ;;
+        *)
+            if [ -n "$ROOT" ] && [ "$ALLOW_NON_HTTPS" = 1 ]; then
+                return 0
+            fi
+            return 1
+            ;;
+    esac
+}
+
+sha256_file() {
+    sha256sum "$1" 2>/dev/null | awk '{print $1}'
+}
+
+file_mode_octal() {
+    _m=$(stat -c %a "$1" 2>/dev/null || echo 644)
+    case "$_m" in
+        [0-7][0-7][0-7]) printf '0%s\n' "$_m" ;;
+        [0-7][0-7][0-7][0-7]) printf '%s\n' "$_m" ;;
+        *) printf '0644\n' ;;
+    esac
+}
+
+atomic_write_text() {
+    _dst=$1
+    _val=$2
+    _dir=$(dirname "$_dst")
+    _base=$(basename "$_dst")
+    mkdir -p "$_dir" || return 1
+    _tmp="$_dir/.tmp.update.$_base.$$"
+    printf '%s\n' "$_val" >"$_tmp" || { rm -f "$_tmp"; return 1; }
+    sync
+    mv -f "$_tmp" "$_dst" || { rm -f "$_tmp"; return 1; }
+    sync
+}
+
+# Copy src -> same-fs dot-prefixed temp file, sync, verify sha256, chmod, mv, sync.
+# Empty mode skips chmod (for FAT32 USB stick).
+atomic_install_file() {
+    _src=$1
+    _dst=$2
+    _exp_sha=$3
+    _mode=$4
+    if [ -f "$_dst" ] && [ ! -L "$_dst" ]; then
+        _cur_sha=$(sha256_file "$_dst")
+        if [ "$_cur_sha" = "$_exp_sha" ]; then
+            if [ -z "$_mode" ] || [ "$(file_mode_octal "$_dst")" = "$_mode" ]; then
+                return 0
+            fi
+        fi
+    fi
+    _dir=$(dirname "$_dst")
+    _base=$(basename "$_dst")
+    mkdir -p "$_dir" || return 1
+    _tmp="$_dir/.tmp.update.$_base.$$"
+    cp "$_src" "$_tmp" || { rm -f "$_tmp"; return 1; }
+    sync
+    _got_sha=$(sha256_file "$_tmp")
+    if [ "$_got_sha" != "$_exp_sha" ]; then
+        rm -f "$_tmp"
+        log "sha256 mismatch installing $_dst (expected $_exp_sha got $_got_sha)"
+        return 1
+    fi
+    if [ -n "$_mode" ]; then
+        chmod "$_mode" "$_tmp" || { rm -f "$_tmp"; return 1; }
+    fi
+    mv -f "$_tmp" "$_dst" || { rm -f "$_tmp"; return 1; }
+    sync
+}
+
+read_first_line() {
+    if [ -r "$1" ]; then
+        head -n 1 "$1" 2>/dev/null | tr -d '\r'
+    else
+        printf '%s\n' "$2"
+    fi
+}
+
+current_release() {
+    _r=$(read_first_line "$CUR_REL_FILE" "0")
+    case "$_r" in ''|*[!0-9]*) _r=0 ;; esac
+    printf '%s\n' "$_r"
+}
+
+current_version() {
+    read_first_line "$CUR_VER_FILE" "none"
+}
+
+current_state() {
+    if [ -r "$JOURNAL/state" ]; then
+        _s=$(read_first_line "$JOURNAL/state" "idle")
+        [ -n "$_s" ] && { printf '%s\n' "$_s"; return 0; }
+    fi
+    printf 'idle\n'
+}
+
+set_last_result() {
+    atomic_write_text "$LAST_RESULT_FILE" "$1" 2>/dev/null || true
+}
+
+set_available() {
+    atomic_write_text "$AVAIL_VER_FILE" "$1" 2>/dev/null || true
+}
+
+set_last_check() {
+    atomic_write_text "$LAST_CHECK_FILE" "$1" 2>/dev/null || true
+}
+
+journal_set_state() {
+    mkdir -p "$JOURNAL" || return 1
+    atomic_write_text "$JOURNAL/state" "$1" || return 1
+    maybe_crash "$1"
+}
+
+journal_read_meta() {
+    [ -r "$JOURNAL/meta" ] || return 0
+    sed -n "s/^$1=//p" "$JOURNAL/meta" 2>/dev/null | tail -n 1 | tr -d '\r'
+}
+
+is_bad_release() {
+    _rel=$1
+    [ -r "$BAD_RELEASES" ] || return 1
+    grep -qx "$_rel" "$BAD_RELEASES" 2>/dev/null
+}
+
+mark_bad_release() {
+    _rel=$1
+    case "$_rel" in ''|0|*[!0-9]*) return 0 ;; esac
+    if is_bad_release "$_rel"; then
+        return 0
+    fi
+    _tmp="$UPDATE_DIR/.tmp.update.bad-releases.$$"
+    if [ -r "$BAD_RELEASES" ]; then
+        cat "$BAD_RELEASES" >"$_tmp"
+    else
+        : >"$_tmp"
+    fi
+    printf '%s\n' "$_rel" >>"$_tmp"
+    sync
+    mv -f "$_tmp" "$BAD_RELEASES"
+    sync
+}
+
+acquire_action_lock() {
+    ensure_dirs
+    exec 9>"$ACTION_LOCK" || return 1
+    flock -n 9 || return 1
+}
+
+clock_is_sane() {
+    _now=$(date +%s 2>/dev/null || echo 0)
+    case "$_now" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_now" -ge "$MIN_EPOCH" ]
+}
+
+# Strict path allowlist and traversal/config protection.
+# Usage: validate_allowed_path /abs/path [is_remove]
+validate_allowed_path() {
+    _p=$1
+    _is_rm=${2-0}
+
+    # Must start with /, not end with /, no //, safe characters only.
+    case "$_p" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    case "$_p" in
+        */|*//*|*[!A-Za-z0-9/._+-]*) return 1 ;;
+    esac
+    # Reject . or .. path components.
+    case "$_p/" in
+        */./*|*/../*) return 1 ;;
+    esac
+    # Reject device-specific configs and keys unconditionally.
+    case "$_p" in
+        *.conf|*/authorized_keys|*/.tmp.update.*) return 1 ;;
+    esac
+
+    case "$_p" in
+        /etc/init.d/startup/?*)
+            _rest=${_p#/etc/init.d/startup/}
+            case "$_rest" in
+                */*|.*) return 1 ;;
+            esac
+            if [ "$_is_rm" = 1 ] && [ "$_rest" = "S02steamlink-update.sh" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+        /mnt/config/bin/?*)
+            _rest=${_p#/mnt/config/bin/}
+            case "/$_rest" in
+                */.*) return 1 ;;
+            esac
+            return 0
+            ;;
+        /mnt/config/ble-proxy/esphome-linux)
+            return 0
+            ;;
+        /mnt/config/usbip/bin/?*|/mnt/config/usbip/lib/?*|/mnt/config/usbip/modules/?*|/mnt/config/usbip/share/?*)
+            _rest=${_p#/mnt/config/usbip/}
+            case "/$_rest" in
+                */.*) return 1 ;;
+            esac
+            return 0
+            ;;
+        /mnt/config/setup/www/?*)
+            _rest=${_p#/mnt/config/setup/www/}
+            case "/$_rest" in
+                */.*) return 1 ;;
+            esac
+            return 0
+            ;;
+        /mnt/config/setup/apply-wifi.sh|/mnt/config/setup/stop-web.sh)
+            return 0
+            ;;
+        /mnt/config/update/?*)
+            _rest=${_p#/mnt/config/update/}
+            case "$_rest" in
+                */*|.*|update.conf|bad-releases|current.*|available.*|last_*|journal|journal.*|stage|prev|prev.*|*.log)
+                    return 1
+                    ;;
+            esac
+            if [ "$_is_rm" = 1 ]; then
+                case "$_rest" in
+                    steamlink-update|ca-certificates.crt|release.pub) return 1 ;;
+                esac
+            fi
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Verify no component under ROOT (parents or target) is a symlink.
+check_no_symlinks_under_root() {
+    _path=$1
+    _cur=""
+    _rem=${_path#/}
+    while [ -n "$_rem" ]; do
+        case "$_rem" in
+            */*)
+                _comp=${_rem%%/*}
+                _rem=${_rem#*/}
+                ;;
+            *)
+                _comp=$_rem
+                _rem=""
+                ;;
+        esac
+        _cur="$_cur/$_comp"
+        if [ -L "$ROOT$_cur" ]; then
+            log "refusing symlink component: $ROOT$_cur"
+            return 1
+        fi
+    done
+    return 0
+}
+
+verify_signature() {
+    _f=$1
+    _sig=$2
+    if [ ! -r "$PUBKEY" ] || [ ! -s "$PUBKEY" ]; then
+        log "missing public key: $PUBKEY"
+        return 2
+    fi
+    [ -s "$_f" ] && [ -s "$_sig" ] || return 1
+    _out=$(openssl dgst -sha256 -verify "$PUBKEY" -signature "$_sig" "$_f" 2>/dev/null) || return 1
+    case "$_out" in
+        *'Verified OK'*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+download_file() {
+    _url=$1
+    _dst=$2
+    if [ ! -r "$CA_BUNDLE" ] || [ ! -s "$CA_BUNDLE" ]; then
+        log "missing CA bundle: $CA_BUNDLE"
+        return 1
+    fi
+    curl -fsSL --cacert "$CA_BUNDLE" --connect-timeout 20 --max-time 300 -o "$_dst" "$_url" 2>/dev/null
+}
+
+# Parse and strictly validate a signature-verified manifest into parsed lists in out_dir.
+# Sets globals: M_FORMAT M_RELEASE M_VERSION M_PUBLISHED M_PAYLOAD_NAME M_PAYLOAD_SIZE M_PAYLOAD_SHA M_FILE_COUNT M_REMOVE_COUNT
+parse_manifest() {
+    _mf=$1
+    _outdir=$2
+
+    M_FORMAT=
+    M_RELEASE=
+    M_VERSION=
+    M_PUBLISHED=
+    M_PAYLOAD_NAME=
+    M_PAYLOAD_SIZE=
+    M_PAYLOAD_SHA=
+    M_FILE_COUNT=0
+    M_REMOVE_COUNT=0
+
+    mkdir -p "$_outdir" || return 1
+    : >"$_outdir/files.list"
+    : >"$_outdir/removes.list"
+    : >"$_outdir/seen.paths"
+
+    # Reject CR bytes anywhere in manifest.
+    if tr -cd '\r' <"$_mf" | wc -c | awk '{exit ($1==0 ? 0 : 1)}'; then
+        :
+    else
+        log "manifest contains CR characters"
+        return 1
+    fi
+
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            '')
+                log "manifest contains blank line"
+                return 1
+                ;;
+            format=*)
+                [ -z "$M_FORMAT" ] || { log "duplicate format"; return 1; }
+                M_FORMAT=${_line#format=}
+                [ "$M_FORMAT" = "1" ] || { log "unsupported format: $M_FORMAT"; return 1; }
+                ;;
+            release=*)
+                [ -z "$M_RELEASE" ] || { log "duplicate release"; return 1; }
+                M_RELEASE=${_line#release=}
+                case "$M_RELEASE" in
+                    ''|0*|*[!0-9]*) log "invalid release: $M_RELEASE"; return 1 ;;
+                esac
+                ;;
+            version=*)
+                [ -z "$M_VERSION" ] || { log "duplicate version"; return 1; }
+                M_VERSION=${_line#version=}
+                case "$M_VERSION" in
+                    ''|*[!A-Za-z0-9._+-]*) log "invalid version: $M_VERSION"; return 1 ;;
+                esac
+                ;;
+            published=*)
+                [ -z "$M_PUBLISHED" ] || { log "duplicate published"; return 1; }
+                M_PUBLISHED=${_line#published=}
+                case "$M_PUBLISHED" in
+                    ''|*[!0-9]*) log "invalid published: $M_PUBLISHED"; return 1 ;;
+                esac
+                ;;
+            payload_name=*)
+                [ -z "$M_PAYLOAD_NAME" ] || { log "duplicate payload_name"; return 1; }
+                M_PAYLOAD_NAME=${_line#payload_name=}
+                case "$M_PAYLOAD_NAME" in
+                    ''|.*|*..*|*/*|*[!A-Za-z0-9._-]*) log "invalid payload_name: $M_PAYLOAD_NAME"; return 1 ;;
+                esac
+                ;;
+            payload_size=*)
+                [ -z "$M_PAYLOAD_SIZE" ] || { log "duplicate payload_size"; return 1; }
+                M_PAYLOAD_SIZE=${_line#payload_size=}
+                case "$M_PAYLOAD_SIZE" in
+                    ''|0*|*[!0-9]*) log "invalid payload_size: $M_PAYLOAD_SIZE"; return 1 ;;
+                esac
+                ;;
+            payload_sha256=*)
+                [ -z "$M_PAYLOAD_SHA" ] || { log "duplicate payload_sha256"; return 1; }
+                M_PAYLOAD_SHA=${_line#payload_sha256=}
+                if ! printf '%s\n' "$M_PAYLOAD_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+                    log "invalid payload_sha256"
+                    return 1
+                fi
+                ;;
+            'file '*)
+                set -f
+                set -- $_line
+                set +f
+                if [ "$#" -ne 4 ] || [ "$1" != "file" ]; then
+                    log "malformed file line: $_line"
+                    return 1
+                fi
+                _fsha=$2
+                _fmode=$3
+                _fpath=$4
+                # Reject lines with extra/multiple spaces or tabs.
+                if [ "$_line" != "file $_fsha $_fmode $_fpath" ]; then
+                    log "non-canonical whitespace in file line"
+                    return 1
+                fi
+                if ! printf '%s\n' "$_fsha" | grep -Eq '^[0-9a-f]{64}$'; then
+                    log "invalid file sha256 for $_fpath"
+                    return 1
+                fi
+                case "$_fmode" in
+                    0[0-7][0-7][0-7]) ;;
+                    *) log "invalid file mode $_fmode for $_fpath"; return 1 ;;
+                esac
+                if ! validate_allowed_path "$_fpath" 0; then
+                    log "path outside allowlist: $_fpath"
+                    return 1
+                fi
+                if grep -qxF "$_fpath" "$_outdir/seen.paths" 2>/dev/null; then
+                    log "duplicate path in manifest: $_fpath"
+                    return 1
+                fi
+                printf '%s\n' "$_fpath" >>"$_outdir/seen.paths"
+                printf '%s %s %s\n' "$_fsha" "$_fmode" "$_fpath" >>"$_outdir/files.list"
+                M_FILE_COUNT=$((M_FILE_COUNT + 1))
+                ;;
+            'remove '*)
+                set -f
+                set -- $_line
+                set +f
+                if [ "$#" -ne 2 ] || [ "$1" != "remove" ]; then
+                    log "malformed remove line: $_line"
+                    return 1
+                fi
+                _rpath=$2
+                if [ "$_line" != "remove $_rpath" ]; then
+                    log "non-canonical whitespace in remove line"
+                    return 1
+                fi
+                if ! validate_allowed_path "$_rpath" 1; then
+                    log "remove path outside allowlist: $_rpath"
+                    return 1
+                fi
+                if grep -qxF "$_rpath" "$_outdir/seen.paths" 2>/dev/null; then
+                    log "duplicate path in manifest: $_rpath"
+                    return 1
+                fi
+                printf '%s\n' "$_rpath" >>"$_outdir/seen.paths"
+                printf '%s\n' "$_rpath" >>"$_outdir/removes.list"
+                M_REMOVE_COUNT=$((M_REMOVE_COUNT + 1))
+                ;;
+            *)
+                log "unknown manifest line: $_line"
+                return 1
+                ;;
+        esac
+    done <"$_mf"
+
+    if [ -z "$M_FORMAT" ] || [ -z "$M_RELEASE" ] || [ -z "$M_VERSION" ] || \
+       [ -z "$M_PUBLISHED" ] || [ -z "$M_PAYLOAD_NAME" ] || \
+       [ -z "$M_PAYLOAD_SIZE" ] || [ -z "$M_PAYLOAD_SHA" ]; then
+        log "manifest missing required header fields"
+        return 1
+    fi
+    if [ $((M_FILE_COUNT + M_REMOVE_COUNT)) -lt 1 ]; then
+        log "manifest has no file or remove entries"
+        return 1
+    fi
+    return 0
+}
+
+check_free_space() {
+    _payload_bytes=$1
+    # Need room for tarball + extracted tree + backup + atomic temp files + headroom.
+    _req_kb=$(( (_payload_bytes * 4) / 1024 + 16384 ))
+    _avail_kb=$(df -Pk "$UPDATE_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+    case "$_avail_kb" in
+        ''|*[!0-9]*)
+            log "cannot determine free space on $UPDATE_DIR"
+            return 1
+            ;;
+    esac
+    if [ "$_avail_kb" -lt "$_req_kb" ]; then
+        log "insufficient free space: avail=${_avail_kb}KB required=${_req_kb}KB"
+        return 1
+    fi
+    return 0
+}
+
+# Inspect tar archive BEFORE extracting to block symlinks, hardlinks, devices, traversal, and unlisted files.
+validate_tar_archive() {
+    _tarball=$1
+    _files_list=$2
+    _tv="$STAGE/tar.tv"
+    _tz="$STAGE/tar.tz"
+
+    tar -tvzf "$_tarball" >"$_tv" 2>/dev/null || { log "tar -tvzf failed"; return 1; }
+    tar -tzf "$_tarball" >"$_tz" 2>/dev/null || { log "tar -tzf failed"; return 1; }
+
+    while IFS= read -r _line; do
+        case "$_line" in
+            -*|d*) ;;
+            *)
+                log "refusing non-regular tar entry: $_line"
+                return 1
+                ;;
+        esac
+        case "$_line" in
+            *' -> '*|*' link to '*)
+                log "refusing link tar entry: $_line"
+                return 1
+                ;;
+        esac
+    done <"$_tv"
+
+    while IFS= read -r _entry; do
+        [ -n "$_entry" ] || continue
+        case "$_entry" in
+            /*)
+                log "refusing absolute tar path: $_entry"
+                return 1
+                ;;
+        esac
+        _norm=$_entry
+        while :; do
+            case "$_norm" in
+                ./*) _norm=${_norm#./} ;;
+                *) break ;;
+            esac
+        done
+        [ -n "$_norm" ] || continue
+        case "/$_norm/" in
+            */../*|*/./*)
+                log "refusing traversal tar path: $_entry"
+                return 1
+                ;;
+        esac
+        case "$_norm" in
+            */) continue ;;
+        esac
+        _abs="/$_norm"
+        if ! awk -v p="$_abs" '$3 == p { found=1; exit } END { exit (found ? 0 : 1) }' "$_files_list"; then
+            log "tar contains file not in manifest: $_abs"
+            return 1
+        fi
+    done <"$_tz"
+
+    return 0
+}
+
+# Verify every extracted file matches manifest sha256 and no unexpected files or symlinks exist.
+verify_extracted_files() {
+    _ext=$1
+    _files_list=$2
+
+    if [ -n "$(find "$_ext" -type l 2>/dev/null)" ]; then
+        log "symlink found after extraction"
+        return 1
+    fi
+    if [ -n "$(find "$_ext" ! -type f ! -type d 2>/dev/null)" ]; then
+        log "special file found after extraction"
+        return 1
+    fi
+
+    _expected_count=0
+    while IFS=' ' read -r _sha _mode _path; do
+        [ -n "$_path" ] || continue
+        _expected_count=$((_expected_count + 1))
+        _src="$_ext$_path"
+        if [ ! -f "$_src" ] || [ -L "$_src" ]; then
+            log "missing or invalid extracted file: $_path"
+            return 1
+        fi
+        _got=$(sha256_file "$_src")
+        if [ "$_got" != "$_sha" ]; then
+            log "extracted file hash mismatch for $_path (expected $_sha got $_got)"
+            return 1
+        fi
+    done <"$_files_list"
+
+    _actual_count=$(find "$_ext" -type f 2>/dev/null | wc -l | awk '{print $1}')
+    if [ "$_actual_count" -ne "$_expected_count" ]; then
+        log "extracted file count mismatch: actual=$_actual_count expected=$_expected_count"
+        return 1
+    fi
+    return 0
+}
+
+# Rename first: a half-deleted journal must never be mistaken for a live one.
+discard_journal() {
+    rm -rf "$UPDATE_DIR/journal.done"
+    [ ! -d "$JOURNAL" ] || mv "$JOURNAL" "$UPDATE_DIR/journal.done"
+    sync
+    rm -rf "$UPDATE_DIR/journal.done" "$STAGE"
+    sync
+}
+
+# Refuse a release whose scripts do not parse or whose updater cannot run here.
+smoke_test_scripts() {
+    _ext=$1
+    while IFS=' ' read -r _sha _mode _path; do
+        [ -n "$_path" ] || continue
+        case "$(head -n 1 "$_ext$_path" | tr -d '\000')" in
+            '#!/bin/sh'*|'#!/bin/ash'*) ;;
+            *) continue ;;
+        esac
+        if ! ${SHELL_BIN:-sh} -n "$_ext$_path" 2>/dev/null; then
+            log "script does not parse: $_path"
+            return 1
+        fi
+    done <"$2"
+    _new="$_ext/mnt/config/update/steamlink-update"
+    [ -f "$_new" ] || return 0
+    case "$(${SHELL_BIN:-sh} "$_new" status 2>/dev/null)" in
+        version=*) return 0 ;;
+    esac
+    log "new updater does not run"
+    return 1
+}
+
+cleanup_temp_files() {
+    rm -rf "$UPDATE_DIR/journal.done"
+    # Remove any leftover dot-prefixed temp files from managed dirs (never touches S* scripts).
+    for _d in "$ROOT/etc/init.d/startup" "$UPDATE_DIR" "$ROOT/mnt/config/bin" "$ROOT/mnt/config/ble-proxy" "$ROOT/mnt/config/setup"; do
+        [ -d "$_d" ] || continue
+        rm -f "$_d"/.tmp.update.* 2>/dev/null || true
+    done
+}
+
+# Sync a set of files and removals to the USB stick if one with steamlink/overlay is attached.
+# Usage: sync_usb_stick SRC_ROOT FILES_LIST REMOVES_LIST CRASH_TAG
+# FILES_LIST format: <sha256> <mode> <abs_path>
+# REMOVES_LIST format: <abs_path>
+sync_usb_stick() {
+    _src_root=$1
+    _flist=$2
+    _rlist=$3
+    _crash_mid=$4
+
+    _mnt="$ROOT/tmp/steamlink-update-usb"
+    mkdir -p "$_mnt" 2>/dev/null || return 1
+
+    for _dev in $STICK_DEVS; do
+        # On real hardware require a block device; in test sandbox allow mock files/dirs/devices.
+        if [ -z "$ROOT" ]; then
+            [ -b "$_dev" ] || continue
+        else
+            [ -e "$_dev" ] || continue
+        fi
+
+        if ! mount -t vfat "$_dev" "$_mnt" >/dev/null 2>&1; then
+            continue
+        fi
+
+        if [ ! -d "$_mnt/steamlink/overlay" ]; then
+            umount "$_mnt" >/dev/null 2>&1 || true
+            continue
+        fi
+
+        log "updating USB stick overlay on $_dev"
+        _total=0
+        if [ -r "$_flist" ]; then
+            _total=$(wc -l <"$_flist" 2>/dev/null | awk '{print $1}')
+        fi
+        _idx=0
+        _failed=0
+
+        if [ -r "$_flist" ]; then
+            while IFS=' ' read -r _sha _mode _path; do
+                [ -n "$_path" ] || continue
+                _idx=$((_idx + 1))
+                if [ -n "$_crash_mid" ] && [ "$_total" -ge 2 ] && [ "$_idx" -eq $((_total / 2 + 1)) ]; then
+                    maybe_crash "$_crash_mid"
+                fi
+                if ! atomic_install_file "$_src_root$_path" "$_mnt/steamlink/overlay$_path" "$_sha" ""; then
+                    _failed=1
+                    break
+                fi
+            done <"$_flist"
+        fi
+
+        if [ "$_failed" = 0 ] && [ -r "$_rlist" ]; then
+            while IFS= read -r _rpath; do
+                [ -n "$_rpath" ] || continue
+                rm -f "$_mnt/steamlink/overlay$_rpath" || { _failed=1; break; }
+            done <"$_rlist"
+        fi
+
+        rm -f "$_mnt/steamlink/overlay/etc/init.d/startup"/.tmp.update.* 2>/dev/null || true
+        sync
+        umount "$_mnt" >/dev/null 2>&1 || true
+        rmdir "$_mnt" 2>/dev/null || true
+
+        if [ "$_failed" != 0 ]; then
+            log "failed updating USB stick on $_dev"
+            return 1
+        fi
+        return 0
+    done
+
+    rmdir "$_mnt" 2>/dev/null || true
+    return 0
+}
+
+# Health probes.
+probe_gateway() {
+    _gw=$(route -n 2>/dev/null | awk '$1=="0.0.0.0" {print $2; exit}')
+    [ -n "$_gw" ] && [ "$_gw" != "0.0.0.0" ] || return 1
+    ping -c 1 -W 2 "$_gw" >/dev/null 2>&1
+}
+
+probe_sshd() {
+    netstat -lnt 2>/dev/null | grep -q ':22 '
+}
+
+# Exact same API probe used by S98steamlink-ble-proxy.sh.
+probe_ble_api() {
+    (printf '\000\000\001\000\000\120'; [ "$BLE_PROBE_HOLD" -gt 0 ] && sleep "$BLE_PROBE_HOLD") |
+        run_timeout 8 nc -w 3 127.0.0.1 6053 2>/dev/null |
+        hexdump -v -e '1/1 "%02x"' | grep -q '^00..02.*00..5108'
+}
+
+probe_usbipd() {
+    netstat -lnt 2>/dev/null | grep -q ':3240 '
+}
+
+do_reboot() {
+    sync
+    if [ -n "$REBOOT_OVERRIDE" ]; then
+        "$REBOOT_OVERRIDE"
+        return $?
+    fi
+    if [ -x "$ROOT/etc/init.d/reboot.sh" ]; then
+        "$ROOT/etc/init.d/reboot.sh"
+    else
+        reboot
+    fi
+}
+
+# Kill every old S98 supervisor AND maintenance loop by actual pid (pidfile is unreliable)
+# and kill -9 esphome-linux, then start the updated S98 hook.
+restart_s98() {
+    log "restarting S98 BLE proxy supervisor and daemon"
+    _pids=""
+
+    for _pf in \
+        "$RUN_DIR/steamlink-ble-proxy.pid" \
+        "$RUN_DIR/steamlink-ble-proxy-maintenance.pid" \
+        "$RUN_DIR/steamlink-ble-proxy-backup-cleanup.pid"; do
+        if [ -r "$_pf" ]; then
+            _p=$(cat "$_pf" 2>/dev/null | tr -d '\r')
+            case "$_p" in
+                ''|*[!0-9]*) ;;
+                *) _pids="$_pids $_p" ;;
+            esac
+        fi
+    done
+
+    # Find every running S98 shell/subshell by command line.
+    _ps_pids=$( (ps w 2>/dev/null || ps 2>/dev/null) | awk -v self="$$" '
+        /S98steamlink-ble-proxy\.sh/ && !/awk/ {
+            if ($1 ~ /^[0-9]+$/ && $1 != self) print $1
+        }' )
+    for _p in $_ps_pids; do
+        _pids="$_pids $_p"
+    done
+
+    for _p in $_pids; do
+        kill -15 "$_p" 2>/dev/null || true
+    done
+    if [ -n "$_pids" ]; then
+        [ "$RESTART_WAIT" -gt 0 ] && sleep "$RESTART_WAIT"
+        for _p in $_pids; do
+            kill -9 "$_p" 2>/dev/null || true
+        done
+    fi
+
+    rm -f \
+        "$RUN_DIR/steamlink-ble-proxy.pid" \
+        "$RUN_DIR/steamlink-ble-proxy-maintenance.pid" \
+        "$RUN_DIR/steamlink-ble-proxy-backup-cleanup.pid"
+
+    # SIGKILL esphome-linux unconditionally so no old instance fights the new supervisor.
+    _ble_pids=$(pidof esphome-linux 2>/dev/null || true)
+    _ps_ble=$( (ps w 2>/dev/null || ps 2>/dev/null) | awk -v self="$$" '
+        /esphome-linux/ && !/awk/ {
+            if ($1 ~ /^[0-9]+$/ && $1 != self) print $1
+        }' )
+    for _p in $_ble_pids $_ps_ble; do
+        kill -9 "$_p" 2>/dev/null || true
+    done
+
+    if [ -x "$ROOT/etc/init.d/startup/S98steamlink-ble-proxy.sh" ]; then
+        (
+            exec 8>&- 9>&- 2>/dev/null || true
+            "$ROOT/etc/init.d/startup/S98steamlink-ble-proxy.sh" >/dev/null 2>&1 || true
+        )
+    fi
+}
+
+restart_usbip() {
+    log "restarting usbipd"
+    if [ -x "$ROOT/mnt/config/usbip/bin/usbip-stop" ]; then
+        ( exec 8>&- 9>&- 2>/dev/null || true; "$ROOT/mnt/config/usbip/bin/usbip-stop" >/dev/null 2>&1 || true )
+    else
+        for _p in $(pidof usbipd 2>/dev/null || true); do
+            kill -15 "$_p" 2>/dev/null || true
+        done
+    fi
+    [ "$RESTART_WAIT" -gt 0 ] && sleep "$RESTART_WAIT"
+    if [ -x "$ROOT/mnt/config/usbip/bin/usbip-start" ]; then
+        ( exec 8>&- 9>&- 2>/dev/null || true; "$ROOT/mnt/config/usbip/bin/usbip-start" >/dev/null 2>&1 || true )
+    fi
+}
+
+restart_devstatus() {
+    log "restarting steamlink-device-status"
+    for _p in $(pidof steamlink-device-status 2>/dev/null || true); do
+        kill -15 "$_p" 2>/dev/null || true
+    done
+}
+
+# Execute idempotent rollback from JOURNAL/backup to BOTH live flash and USB stick.
+execute_rollback_journal() {
+    _mark_bad=$1
+    _result_tag=${2-rolled_back}
+
+    journal_set_state "rolling_back" || return 1
+
+    _old_rel=$(journal_read_meta OLD_RELEASE)
+    _old_ver=$(journal_read_meta OLD_VERSION)
+    _new_rel=$(journal_read_meta NEW_RELEASE)
+    _meta_mark_bad=$(journal_read_meta MARK_BAD)
+    if [ "$_mark_bad" = 1 ] || [ "$_meta_mark_bad" = 1 ]; then
+        _mark_bad=1
+    fi
+
+    _blist="$JOURNAL/backup.list"
+    _alist="$JOURNAL/added.list"
+    _broot="$JOURNAL/backup"
+
+    if [ -r "$_blist" ]; then
+        _total=$(wc -l <"$_blist" 2>/dev/null | awk '{print $1}')
+        _idx=0
+        while IFS=' ' read -r _sha _mode _path; do
+            [ -n "$_path" ] || continue
+            _idx=$((_idx + 1))
+            if [ "$_total" -ge 2 ] && [ "$_idx" -eq $((_total / 2 + 1)) ]; then
+                maybe_crash "rolling_back_mid"
+            fi
+            atomic_install_file "$_broot$_path" "$ROOT$_path" "$_sha" "$_mode" || return 1
+        done <"$_blist"
+    fi
+
+    if [ -r "$_alist" ]; then
+        while IFS= read -r _apath; do
+            [ -n "$_apath" ] || continue
+            rm -f "$ROOT$_apath"
+        done <"$_alist"
+    fi
+
+    sync
+    sync_usb_stick "$_broot" "$_blist" "$_alist" "" || true
+    cleanup_temp_files
+
+    if [ -n "$_old_rel" ]; then
+        atomic_write_text "$CUR_REL_FILE" "$_old_rel" || return 1
+    fi
+    if [ -n "$_old_ver" ]; then
+        atomic_write_text "$CUR_VER_FILE" "$_old_ver" || return 1
+    fi
+
+    if [ "$_mark_bad" = 1 ] && [ -n "$_new_rel" ]; then
+        mark_bad_release "$_new_rel"
+        log "marked release $_new_rel as bad"
+    fi
+
+    set_last_result "$_result_tag"
+    set_available "none"
+    discard_journal
+    log "rollback complete (restored release=${_old_rel:-0} version=${_old_ver:-none})"
+    return 0
+}
+
+# Promote journal backup -> prev/ for future manual rollback and clear active journal.
+commit_health_journal() {
+    journal_set_state "committing_health" || return 1
+
+    if [ -d "$JOURNAL/backup" ]; then
+        rm -rf "$UPDATE_DIR/prev.new" "$UPDATE_DIR/prev.old"
+        mkdir -p "$UPDATE_DIR/prev.new" || return 1
+        cp -R "$JOURNAL/backup" "$UPDATE_DIR/prev.new/backup" || return 1
+        [ -r "$JOURNAL/backup.list" ] && cp "$JOURNAL/backup.list" "$UPDATE_DIR/prev.new/backup.list"
+        [ -r "$JOURNAL/added.list" ] && cp "$JOURNAL/added.list" "$UPDATE_DIR/prev.new/added.list"
+        [ -r "$JOURNAL/meta" ] && cp "$JOURNAL/meta" "$UPDATE_DIR/prev.new/meta"
+        sync
+        if [ -d "$PREV" ]; then
+            mv "$PREV" "$UPDATE_DIR/prev.old" || return 1
+        fi
+        mv "$UPDATE_DIR/prev.new" "$PREV" || return 1
+        sync
+        rm -rf "$UPDATE_DIR/prev.old"
+    fi
+
+    set_last_result "healthy"
+    set_available "none"
+    discard_journal
+    log "health gate passed; update committed"
+    return 0
+}
+
+run_health_gate() {
+    _pre_ble=$(journal_read_meta PRE_BLE)
+    _pre_usbip=$(journal_read_meta PRE_USBIP)
+    [ -n "$_pre_ble" ] || _pre_ble=0
+    [ -n "$_pre_usbip" ] || _pre_usbip=0
+
+    log "health gate start (timeout=${HEALTH_TIMEOUT}s pre_ble=$_pre_ble pre_usbip=$_pre_usbip)"
+    _elapsed=0
+    while :; do
+        _fail=""
+        if ! probe_gateway; then
+            _fail="${_fail}gw "
+        fi
+        if ! probe_sshd; then
+            _fail="${_fail}sshd "
+        fi
+        if [ "$_pre_ble" = 1 ] && ! probe_ble_api; then
+            _fail="${_fail}ble "
+        fi
+        if [ "$_pre_usbip" = 1 ] && ! probe_usbipd; then
+            _fail="${_fail}usbip "
+        fi
+        if [ ! -x "$UPDATER_BIN" ] || ! run_self status >/dev/null 2>&1; then
+            _fail="${_fail}updater "
+        fi
+
+        if [ -z "$_fail" ]; then
+            commit_health_journal
+            return $?
+        fi
+
+        if [ "$_elapsed" -ge "$HEALTH_TIMEOUT" ]; then
+            log "health gate FAILED after ${_elapsed}s (failed: $_fail); rolling back"
+            # Persist MARK_BAD=1 in journal/meta before rolling back so even a crash during rollback remembers it.
+            if [ -r "$JOURNAL/meta" ]; then
+                printf 'MARK_BAD=1\n' >>"$JOURNAL/meta"
+                sync
+            fi
+            execute_rollback_journal 1 "rolled_back"
+            do_reboot
+            return 1
+        fi
+
+        sleep "$HEALTH_INTERVAL"
+        _elapsed=$((_elapsed + HEALTH_INTERVAL))
+    done
+}
+
+# Fetch and verify manifest into STAGE. Returns:
+#   0 = newer eligible update ready in STAGE (M_* vars populated)
+#   1 = error (last_result updated)
+#   2 = no update needed (up_to_date / bad_release_skipped / delayed / disabled)
+fetch_and_check_manifest() {
+    _mode=$1 # "check" or "apply"
+    load_config
+
+    if [ "$ENABLED" != 1 ]; then
+        set_last_result "disabled"
+        return 2
+    fi
+
+    if ! validate_base_url; then
+        log "invalid BASE_URL: $BASE_URL"
+        set_last_result "invalid_url"
+        return 1
+    fi
+
+    if ! clock_is_sane; then
+        log "clock is not synchronized yet; refusing TLS"
+        set_last_result "clock_unsynced"
+        return 1
+    fi
+
+    _now=$(date +%s)
+    set_last_check "$_now"
+
+    _work="$STAGE/check.$$"
+    rm -rf "$_work"
+    mkdir -p "$_work" || return 1
+
+    if ! download_file "$BASE_URL/manifest.txt" "$_work/manifest.txt"; then
+        rm -rf "$_work"
+        log "failed to download manifest.txt"
+        set_last_result "download_failed"
+        return 1
+    fi
+    if ! download_file "$BASE_URL/manifest.txt.sig" "$_work/manifest.txt.sig"; then
+        rm -rf "$_work"
+        log "failed to download manifest.txt.sig"
+        set_last_result "download_failed"
+        return 1
+    fi
+
+    # Verify signature BEFORE parsing a single byte of manifest.txt.
+    verify_signature "$_work/manifest.txt" "$_work/manifest.txt.sig"
+    _vrc=$?
+    if [ "$_vrc" -eq 2 ]; then
+        rm -rf "$_work"
+        set_last_result "missing_pubkey"
+        return 1
+    elif [ "$_vrc" -ne 0 ]; then
+        rm -rf "$_work"
+        log "manifest signature verification FAILED"
+        set_last_result "bad_signature"
+        return 1
+    fi
+
+    if ! parse_manifest "$_work/manifest.txt" "$_work/parsed"; then
+        rm -rf "$_work"
+        set_last_result "invalid_manifest"
+        return 1
+    fi
+
+    _cur_rel=$(current_release)
+    if [ "$M_RELEASE" -eq "$_cur_rel" ]; then
+        rm -rf "$_work"
+        set_available "none"
+        set_last_result "up_to_date"
+        return 2
+    fi
+    if [ "$M_RELEASE" -lt "$_cur_rel" ]; then
+        rm -rf "$_work"
+        log "refusing downgrade: remote release $M_RELEASE < current $_cur_rel"
+        set_available "none"
+        set_last_result "downgrade_refused"
+        return 1
+    fi
+
+    if is_bad_release "$M_RELEASE"; then
+        rm -rf "$_work"
+        log "skipping known-bad release $M_RELEASE"
+        set_available "none"
+        set_last_result "bad_release_skipped"
+        return 2
+    fi
+
+    set_available "$M_VERSION"
+
+    if [ "$DELAY_HOURS" -gt 0 ]; then
+        _min_age=$((DELAY_HOURS * 3600))
+        _age=$((_now - M_PUBLISHED))
+        if [ "$_age" -lt "$_min_age" ]; then
+            rm -rf "$_work"
+            log "release $M_RELEASE ($M_VERSION) delayed: age=${_age}s < ${_min_age}s"
+            set_last_result "delayed"
+            return 2
+        fi
+    fi
+
+    if [ "$_mode" = "check" ]; then
+        rm -rf "$_work"
+        set_last_result "update_available"
+        return 0
+    fi
+
+    # Preserve verified manifest and parsed lists for apply.
+    rm -rf "$STAGE/verified"
+    mv "$_work" "$STAGE/verified" || return 1
+    return 0
+}
+
+cmd_status() {
+    _ver=$(current_version)
+    _avail=$(read_first_line "$AVAIL_VER_FILE" "none")
+    _st=$(current_state)
+    _lc=$(read_first_line "$LAST_CHECK_FILE" "0")
+    _lr=$(read_first_line "$LAST_RESULT_FILE" "none")
+    printf 'version=%s available=%s state=%s last_check=%s last_result=%s\n' \
+        "$_ver" "$_avail" "$_st" "$_lc" "$_lr"
+}
+
+cmd_check() {
+    ensure_dirs
+    acquire_action_lock || { echo "updater busy" >&2; return 1; }
+    fetch_and_check_manifest "check"
+    _rc=$?
+    if [ "$_rc" -eq 0 ] || [ "$_rc" -eq 2 ]; then
+        cmd_status
+        return 0
+    fi
+    cmd_status
+    return 1
+}
+
+cmd_apply() {
+    ensure_dirs
+    acquire_action_lock || { echo "updater busy" >&2; return 1; }
+
+    _st=$(current_state)
+    if [ "$_st" != "idle" ]; then
+        log "refusing apply while state=$_st"
+        set_last_result "busy_state_$_st"
+        return 1
+    fi
+
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE" || return 1
+
+    fetch_and_check_manifest "apply"
+    _rc=$?
+    if [ "$_rc" -eq 2 ]; then
+        rm -rf "$STAGE"
+        return 0
+    elif [ "$_rc" -ne 0 ]; then
+        rm -rf "$STAGE"
+        return 1
+    fi
+
+    _flist="$STAGE/verified/parsed/files.list"
+    _rlist="$STAGE/verified/parsed/removes.list"
+
+    # Check free space BEFORE downloading payload.
+    if ! check_free_space "$M_PAYLOAD_SIZE"; then
+        rm -rf "$STAGE"
+        set_last_result "low_space"
+        return 1
+    fi
+
+    journal_set_state "preparing" || { rm -rf "$STAGE" "$JOURNAL"; return 1; }
+
+    _payload="$STAGE/$M_PAYLOAD_NAME"
+    if ! download_file "$BASE_URL/$M_PAYLOAD_NAME" "$_payload"; then
+        log "failed to download payload $M_PAYLOAD_NAME"
+        rm -rf "$STAGE" "$JOURNAL"
+        set_last_result "payload_download_failed"
+        return 1
+    fi
+
+    _got_size=$(stat -c %s "$_payload" 2>/dev/null || echo 0)
+    if [ "$_got_size" != "$M_PAYLOAD_SIZE" ]; then
+        log "payload size mismatch: expected=$M_PAYLOAD_SIZE got=$_got_size"
+        rm -rf "$STAGE" "$JOURNAL"
+        set_last_result "payload_size_mismatch"
+        return 1
+    fi
+
+    _got_sha=$(sha256_file "$_payload")
+    if [ "$_got_sha" != "$M_PAYLOAD_SHA" ]; then
+        log "payload sha256 mismatch: expected=$M_PAYLOAD_SHA got=$_got_sha"
+        rm -rf "$STAGE" "$JOURNAL"
+        set_last_result "payload_sha_mismatch"
+        return 1
+    fi
+
+    if ! validate_tar_archive "$_payload" "$_flist"; then
+        rm -rf "$STAGE" "$JOURNAL"
+        set_last_result "invalid_payload_archive"
+        return 1
+    fi
+
+    _ext="$STAGE/extracted"
+    mkdir -p "$_ext" || { rm -rf "$STAGE" "$JOURNAL"; return 1; }
+    if ! tar -xzf "$_payload" -C "$_ext" 2>/dev/null; then
+        log "failed to extract payload"
+        rm -rf "$STAGE" "$JOURNAL"
+        set_last_result "extract_failed"
+        return 1
+    fi
+
+    if ! verify_extracted_files "$_ext" "$_flist"; then
+        rm -rf "$STAGE" "$JOURNAL"
+        set_last_result "file_hash_mismatch"
+        return 1
+    fi
+
+    if ! smoke_test_scripts "$_ext" "$_flist"; then
+        rm -rf "$STAGE" "$JOURNAL"
+        mark_bad_release "$M_RELEASE"
+        set_last_result "broken_release_refused"
+        return 1
+    fi
+
+    # Verify target filesystem has no symlink traps on any managed path.
+    while IFS=' ' read -r _sha _mode _path; do
+        [ -n "$_path" ] || continue
+        if ! check_no_symlinks_under_root "$_path"; then
+            rm -rf "$STAGE" "$JOURNAL"
+            set_last_result "target_symlink_refused"
+            return 1
+        fi
+    done <"$_flist"
+    while IFS= read -r _rpath; do
+        [ -n "$_rpath" ] || continue
+        if ! check_no_symlinks_under_root "$_rpath"; then
+            rm -rf "$STAGE" "$JOURNAL"
+            set_last_result "target_symlink_refused"
+            return 1
+        fi
+    done <"$_rlist"
+
+    # Snapshot pre-update service health before touching live files.
+    _pre_ble=0
+    if probe_ble_api; then
+        _pre_ble=1
+    fi
+    _pre_usbip=0
+    if probe_usbipd; then
+        _pre_usbip=1
+    fi
+
+    # Stage 2: Back up all affected live files and compute what changed.
+    journal_set_state "backing_up" || return 1
+    _broot="$JOURNAL/backup"
+    _blist="$JOURNAL/backup.list"
+    _alist="$JOURNAL/added.list"
+    mkdir -p "$_broot" || return 1
+    : >"$_blist"
+    : >"$_alist"
+
+    _changed_other_hook=0
+    _changed_s98=0
+    _changed_usbip_mod=0
+    _changed_usbip=0
+    _changed_devstatus=0
+    _changed_self=0
+
+    while IFS=' ' read -r _sha _mode _path; do
+        [ -n "$_path" ] || continue
+        _live="$ROOT$_path"
+        _changed=1
+        if [ -f "$_live" ]; then
+            _lsha=$(sha256_file "$_live")
+            _lmode=$(file_mode_octal "$_live")
+            _bdst="$_broot$_path"
+            mkdir -p "$(dirname "$_bdst")" || return 1
+            cp "$_live" "$_bdst" || return 1
+            printf '%s %s %s\n' "$_lsha" "$_lmode" "$_path" >>"$_blist"
+            if [ "$_lsha" = "$_sha" ] && [ "$_lmode" = "$_mode" ]; then
+                _changed=0
+            fi
+        else
+            printf '%s\n' "$_path" >>"$_alist"
+        fi
+        if [ "$_changed" = 1 ]; then
+            case "$_path" in
+                /etc/init.d/startup/S98steamlink-ble-proxy.sh|/mnt/config/ble-proxy/esphome-linux)
+                    _changed_s98=1 ;;
+                /etc/init.d/startup/*)
+                    _changed_other_hook=1 ;;
+                /mnt/config/usbip/modules/*)
+                    _changed_usbip_mod=1 ;;
+                /mnt/config/usbip/*)
+                    _changed_usbip=1 ;;
+                /mnt/config/bin/steamlink-device-status)
+                    _changed_devstatus=1 ;;
+                /mnt/config/update/steamlink-update)
+                    _changed_self=1 ;;
+            esac
+        fi
+    done <"$_flist"
+
+    while IFS= read -r _rpath; do
+        [ -n "$_rpath" ] || continue
+        _live="$ROOT$_rpath"
+        if [ -f "$_live" ]; then
+            _lsha=$(sha256_file "$_live")
+            _lmode=$(file_mode_octal "$_live")
+            _bdst="$_broot$_rpath"
+            mkdir -p "$(dirname "$_bdst")" || return 1
+            cp "$_live" "$_bdst" || return 1
+            printf '%s %s %s\n' "$_lsha" "$_lmode" "$_rpath" >>"$_blist"
+            case "$_rpath" in
+                /etc/init.d/startup/S98steamlink-ble-proxy.sh|/mnt/config/ble-proxy/esphome-linux)
+                    _changed_s98=1 ;;
+                /etc/init.d/startup/*)
+                    _changed_other_hook=1 ;;
+                /mnt/config/usbip/modules/*)
+                    _changed_usbip_mod=1 ;;
+                /mnt/config/usbip/*)
+                    _changed_usbip=1 ;;
+            esac
+        fi
+    done <"$_rlist"
+
+    _needs_reboot=0
+    if [ "$_changed_other_hook" = 1 ]; then
+        _needs_reboot=1
+    elif [ "$_changed_usbip_mod" = 1 ] && [ "$_pre_usbip" = 1 ]; then
+        _needs_reboot=1
+    fi
+
+    _old_rel=$(current_release)
+    _old_ver=$(current_version)
+    cat >"$JOURNAL/meta.tmp" <<EOF
+OLD_RELEASE=$_old_rel
+OLD_VERSION=$_old_ver
+NEW_RELEASE=$M_RELEASE
+NEW_VERSION=$M_VERSION
+PRE_BLE=$_pre_ble
+PRE_USBIP=$_pre_usbip
+NEEDS_REBOOT=$_needs_reboot
+MARK_BAD=0
+EOF
+    sync
+    mv -f "$JOURNAL/meta.tmp" "$JOURNAL/meta"
+    atomic_write_text "$JOURNAL/boot_attempts" "0" || return 1
+    sync
+
+    # The running (old) updater supervises the new release until it is healthy;
+    # S02 prefers this copy, so a broken new updater can still be undone.
+    if [ -f "$UPDATER_BIN" ]; then
+        cp "$UPDATER_BIN" "$JOURNAL/updater" && chmod 755 "$JOURNAL/updater" || return 1
+        sync
+    fi
+
+    # Stage 3: Apply to live filesystem.
+    journal_set_state "applying_live" || return 1
+    _total=$(wc -l <"$_flist" 2>/dev/null | awk '{print $1}')
+    _idx=0
+    while IFS=' ' read -r _sha _mode _path; do
+        [ -n "$_path" ] || continue
+        _idx=$((_idx + 1))
+        if [ "$_total" -ge 2 ] && [ "$_idx" -eq $((_total / 2 + 1)) ]; then
+            maybe_crash "applying_live_mid"
+        fi
+        if ! atomic_install_file "$_ext$_path" "$ROOT$_path" "$_sha" "$_mode"; then
+            log "failed installing live file $_path; rolling back"
+            execute_rollback_journal 0 "apply_failed_rolled_back"
+            return 1
+        fi
+    done <"$_flist"
+
+    while IFS= read -r _rpath; do
+        [ -n "$_rpath" ] || continue
+        rm -f "$ROOT$_rpath"
+    done <"$_rlist"
+    sync
+
+    # Stage 4: Refresh USB stick overlay if attached.
+    journal_set_state "syncing_stick" || return 1
+    if ! sync_usb_stick "$_ext" "$_flist" "$_rlist" "syncing_stick_mid"; then
+        log "USB stick sync failed; rolling back"
+        execute_rollback_journal 0 "stick_sync_failed_rolled_back"
+        return 1
+    fi
+
+    # Stage 5: Commit live version and enter pending_health.
+    atomic_write_text "$CUR_REL_FILE" "$M_RELEASE" || return 1
+    atomic_write_text "$CUR_VER_FILE" "$M_VERSION" || return 1
+    set_last_result "pending_health"
+    journal_set_state "pending_health" || return 1
+
+    log "applied release $M_RELEASE ($M_VERSION) reboot=$_needs_reboot s98=$_changed_s98 usbip=$_changed_usbip self=$_changed_self"
+
+    if [ "$_needs_reboot" = 1 ]; then
+        log "rebooting to activate updated startup hooks or modules"
+        do_reboot
+        return 0
+    fi
+
+    if [ "$_changed_s98" = 1 ]; then
+        restart_s98
+    fi
+    if [ "$_changed_usbip" = 1 ] && [ "$_pre_usbip" = 1 ]; then
+        restart_usbip
+    fi
+    if [ "$_changed_devstatus" = 1 ]; then
+        restart_devstatus
+    fi
+
+    run_health_gate
+}
+
+cmd_boot() {
+    ensure_dirs
+    acquire_action_lock || return 0
+    cleanup_temp_files
+
+    _st=$(current_state)
+    case "$_st" in
+        idle)
+            return 0
+            ;;
+        preparing|backing_up)
+            log "boot recovery: cleaning incomplete $_st state"
+            rm -rf "$STAGE" "$JOURNAL"
+            set_last_result "recovered_clean"
+            sync
+            return 0
+            ;;
+        applying_live|syncing_stick)
+            log "boot recovery: rolling back interrupted $_st transaction"
+            execute_rollback_journal 0 "recovered_rollback"
+            return $?
+            ;;
+        rolling_back)
+            log "boot recovery: resuming interrupted rollback"
+            execute_rollback_journal 0 "rolled_back"
+            return $?
+            ;;
+        committing_health)
+            log "boot recovery: finishing health commit"
+            commit_health_journal
+            return $?
+            ;;
+        pending_health)
+            _attempts=$(read_first_line "$JOURNAL/boot_attempts" "0")
+            case "$_attempts" in ''|*[!0-9]*) _attempts=0 ;; esac
+            if [ "$_attempts" -ge "$MAX_BOOT_ATTEMPTS" ]; then
+                log "boot recovery: release did not pass health gate in $MAX_BOOT_ATTEMPTS boots; rolling back"
+                if [ -r "$JOURNAL/meta" ]; then
+                    printf 'MARK_BAD=1\n' >>"$JOURNAL/meta"
+                    sync
+                fi
+                execute_rollback_journal 1 "rolled_back_boot_limit"
+                do_reboot
+                return 0
+            fi
+            _attempts=$((_attempts + 1))
+            atomic_write_text "$JOURNAL/boot_attempts" "$_attempts"
+            log "boot recovery: pending_health attempt $_attempts/$MAX_BOOT_ATTEMPTS"
+            return 0
+            ;;
+        *)
+            log "boot recovery: unknown state $_st; cleaning"
+            rm -rf "$STAGE" "$JOURNAL"
+            sync
+            return 0
+            ;;
+    esac
+}
+
+cmd_rollback() {
+    ensure_dirs
+    acquire_action_lock || { echo "updater busy" >&2; return 1; }
+
+    _st=$(current_state)
+    if [ "$_st" = "pending_health" ] || [ "$_st" = "rolling_back" ]; then
+        log "manual rollback of active journal (state=$_st)"
+        if [ -r "$JOURNAL/meta" ]; then
+            printf 'MARK_BAD=1\n' >>"$JOURNAL/meta"
+            sync
+        fi
+        execute_rollback_journal 1 "rolled_back_manual" || return 1
+        do_reboot
+        return 0
+    fi
+
+    if [ "$_st" != "idle" ]; then
+        log "refusing manual rollback in state $_st"
+        return 1
+    fi
+
+    if [ ! -d "$PREV/backup" ] || [ ! -r "$PREV/meta" ]; then
+        log "no previous release snapshot available for rollback"
+        echo "no previous release available" >&2
+        return 1
+    fi
+
+    rm -rf "$JOURNAL"
+    mkdir -p "$JOURNAL" || return 1
+    cp -R "$PREV/backup" "$JOURNAL/backup" || return 1
+    [ -r "$PREV/backup.list" ] && cp "$PREV/backup.list" "$JOURNAL/backup.list"
+    [ -r "$PREV/added.list" ] && cp "$PREV/added.list" "$JOURNAL/added.list"
+    cp "$PREV/meta" "$JOURNAL/meta" || return 1
+    printf 'MARK_BAD=1\n' >>"$JOURNAL/meta"
+    sync
+
+    execute_rollback_journal 1 "rolled_back_manual" || return 1
+    rm -rf "$PREV"
+    sync
+    do_reboot
+    return 0
+}
+
+cmd_daemon() {
+    ensure_dirs
+    exec 8>"$DAEMON_LOCK" || exit 1
+    flock -n 8 || exit 0
+    printf '%s\n' "$$" >"$DAEMON_PIDFILE"
+
+    # If a release is awaiting post-reboot health verification, verify it first.
+    if [ "$(current_state)" = "pending_health" ]; then
+        (
+            exec 8>&- 2>/dev/null || true
+            run_self _health_gate
+        ) || true
+    fi
+
+    while true; do
+        load_config
+        if [ "$ENABLED" = 1 ]; then
+            while ! clock_is_sane; do
+                sleep 30
+            done
+            _self_before=$(sha256_file "$UPDATER_BIN")
+            (
+                exec 8>&- 2>/dev/null || true
+                run_self apply
+            ) || true
+            _self_after=$(sha256_file "$UPDATER_BIN")
+            if [ -n "$_self_after" ] && [ "$_self_before" != "$_self_after" ] && [ -x "$UPDATER_BIN" ]; then
+                log "re-executing updated steamlink-update daemon"
+                exec 8>&-
+                if [ -n "$SHELL_BIN" ]; then
+                    exec $SHELL_BIN "$UPDATER_BIN" daemon
+                else
+                    exec "$UPDATER_BIN" daemon
+                fi
+            fi
+        fi
+        sleep "$CHECK_INTERVAL"
+    done
+}
+
+cmd_health_gate() {
+    ensure_dirs
+    acquire_action_lock || return 1
+    [ "$(current_state)" = "pending_health" ] || return 0
+    run_health_gate
+}
+
+ACTION=${1-}
+case "$ACTION" in
+    check) cmd_check ;;
+    apply) cmd_apply ;;
+    status) cmd_status ;;
+    rollback) cmd_rollback ;;
+    daemon) cmd_daemon ;;
+    boot) cmd_boot ;;
+    _health_gate) cmd_health_gate ;;
+    *)
+        echo "usage: $0 check|apply|status|rollback|daemon|boot" >&2
+        exit 2
+        ;;
+esac

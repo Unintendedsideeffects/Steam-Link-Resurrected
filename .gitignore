@@ -11,3 +11,4 @@ steamlink/overlay/mnt/config/ssh/authorized_keys
 steamlink/overlay/mnt/config/ble-proxy/ble-proxy.conf
 steamlink/PROVISIONED-SHA256SUMS
 steamlink/overlay/mnt/config/usb-proxy/usb-proxy.conf
+steamlink/overlay/mnt/config/update/update.conf

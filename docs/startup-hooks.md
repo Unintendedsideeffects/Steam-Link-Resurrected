@@ -16,6 +16,7 @@ Every startup hook is engineered to be **inert unless its prerequisite exists** 
 |---|---|---|---|
 | [`S01steamlink-ntp-sync.sh`](../steamlink/overlay/etc/init.d/startup/S01steamlink-ntp-sync.sh) | Always runs | Periodic background clock synchronization | Background subshell daemon with PID file `/var/run/steamlink-ntp-sync.pid` |
 | [`S02hostname`](../steamlink/overlay/etc/init.d/startup/S02hostname) | `/mnt/config/steamlink-usbip.conf` contains valid `STEAMLINK_HOSTNAME` | Sets system hostname via `/bin/hostname` | Exits synchronously immediately |
+| [`S02steamlink-update.sh`](../steamlink/overlay/etc/init.d/startup/S02steamlink-update.sh) | `/mnt/config/update/steamlink-update` is executable | Runs synchronous boot-time update/rollback recovery, then launches the daily signed self-update daemon | Background daemon with lock `/var/run/steamlink-update-daemon.lock` and PID file `/var/run/steamlink-update-daemon.pid` |
 | [`S03install-deploy-key.sh`](../steamlink/overlay/etc/init.d/startup/S03install-deploy-key.sh) | Always runs | Injects fleet deployment public SSH key | Exits synchronously immediately |
 | [`S03steamlink-boot-watchdog.sh`](../steamlink/overlay/etc/init.d/startup/S03steamlink-boot-watchdog.sh) | `/mnt/config/system/enable_lan_factory_reset_watchdog.txt` exists | Waits 10 minutes for `eth0` IP; on failure writes USB factory reset marker | Background subshell daemon with PID file `/var/run/steamlink-boot-watchdog.pid` |
 | [`S04steamlink-setup.sh`](../steamlink/overlay/etc/init.d/startup/S04steamlink-setup.sh) | `/mnt/config/setup/setup.conf` exists and `/mnt/config/setup/disable-setup-web.txt` does **not** exist | Brings up Wi-Fi AP tethering and BusyBox `httpd` on `192.168.42.1:80` | Background monitor loop with PID file `/var/run/steamlink-setup-web.pid` |
@@ -34,6 +35,9 @@ Every startup hook is engineered to be **inert unless its prerequisite exists** 
 
 ### `S01steamlink-ntp-sync.sh`
 Steam Link devices have no real-time clock (RTC) battery; hardware clocks drift or reset on power loss. This script queries `pool.ntp.org` and `time.cloudflare.com` sequentially using `/bin/ntpd -q -n -p`. Once synchronized, it sleeps for 3600 seconds (1 hour); if unreachable, it retries every 60 seconds.
+
+### `S02steamlink-update.sh`
+Runs `/mnt/config/update/steamlink-update boot` synchronously to finish or roll back any interrupted update (or roll back a release that failed to pass the health gate within 3 boots), then starts `/mnt/config/update/steamlink-update daemon` in the background. It is ordered at `S02` so stock `S01config` finishes copying any USB stick overlay first (preventing the stick from reverting a recovery) while every service hook from `S03` through `S99` still waits for recovery to finish before launching. See [`docs/updates.md`](updates.md) for full details.
 
 ### `S03steamlink-boot-watchdog.sh`
 Used for recovery on unattended devices. If `/mnt/config/system/enable_lan_factory_reset_watchdog.txt` is created, it starts a 600-second (10-minute) timer waiting for `eth0` to obtain an IP address. If no IP address is assigned by the deadline, it mounts the USB key, logs kernel buffer dumps and network interface stats to `boot-watchdog-failure.log`, disables itself, and creates `/factory_reset.txt` on the USB key root. It deliberately does not issue a reboot command; the reset triggers upon the next manual power cycle.

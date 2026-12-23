@@ -57,7 +57,8 @@ rm -f "$MOUNTPOINT/steamlink/overlay/mnt/config/ssh/authorized_keys" \
     "$MOUNTPOINT/steamlink/overlay/mnt/config/steamlink-ota.conf" \
     "$MOUNTPOINT/steamlink/overlay/mnt/config/steamlink-usbip.conf" \
     "$MOUNTPOINT/steamlink/overlay/mnt/config/setup/setup.conf" \
-    "$MOUNTPOINT/steamlink/overlay/mnt/config/ble-proxy/ble-proxy.conf"
+    "$MOUNTPOINT/steamlink/overlay/mnt/config/ble-proxy/ble-proxy.conf" \
+    "$MOUNTPOINT/steamlink/overlay/mnt/config/update/update.conf"
 if [ "$ENABLE_SSH" = 0 ]; then
     rm -f "$MOUNTPOINT/steamlink/config/system/enable_ssh.txt"
 fi

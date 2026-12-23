@@ -1,0 +1,30 @@
+diff --git a/plugins/bluetooth_proxy/ble_scanner.cpp b/plugins/bluetooth_proxy/ble_scanner.cpp
+index d02a3cb..6961b97 100644
+--- a/plugins/bluetooth_proxy/ble_scanner.cpp
++++ b/plugins/bluetooth_proxy/ble_scanner.cpp
+@@ -202,6 +202,12 @@ ble_scanner_t *ble_scanner_init(ble_advert_callback_t callback, void *user_data)
+     return scanner;
+ }
+ 
++static int scan_setting(const char *name, int fallback, int low, int high) {
++    const char *text = getenv(name);
++    int value = text ? atoi(text) : 0;
++    return value >= low && value <= high ? value : fallback;
++}
++
+ int ble_scanner_start(ble_scanner_t *scanner) {
+     if (!scanner) {
+         return -1;
+@@ -217,8 +223,10 @@ int ble_scanner_start(ble_scanner_t *scanner) {
+     try {
+ 		BLEPP::ScanParams params;
+ 		params.scan_type = BLEPP::ScanParams::ScanType::Active;
+-		params.interval_ms = 500;  // 500ms for WiFi coexistence
+-		params.window_ms = 60;      // 10% duty cycle (~50ms)
++		/* The radio is shared with Wi-Fi: window / interval is the share of time
++		 * spent listening. Tune it in ble-proxy.conf. */
++		params.interval_ms = scan_setting("BLE_SCAN_INTERVAL_MS", 500, 10, 10000);
++		params.window_ms = scan_setting("BLE_SCAN_WINDOW_MS", 250, 10, params.interval_ms);
+ 		params.filter_duplicates = BLEPP::ScanParams::FilterDuplicates::Off;
+         scanner->scanner->start(params);  /* false = active scanning */
+     } catch (const std::exception &e) {

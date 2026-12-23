@@ -82,6 +82,8 @@ Detailed reference documentation is organized across specialized documents:
   Full walkthrough of `launch.sh` and `create-key.sh` TUI dialogs with screenshots, environment variables for `provision-key.sh`, device-local secret handling, and the setup AP.
 - **[`docs/startup-hooks.md`](docs/startup-hooks.md)**:
   Catalogue of all scripts in `/etc/init.d/startup/`, their specific opt-in prerequisites, execution flags, and background processes.
+- **[`docs/updates.md`](docs/updates.md)**:
+  Signed self-updates, manifest format, allowlist, crash-safe transaction journal, USB stick refresh, health gate, and automatic rollback.
 - **[`docs/ssh.md`](docs/ssh.md)**:
   Key management, the root home directory pitfall (`/home/steam` vs `/root`), dual key installation, and SSH connections.
 - **[`docs/troubleshooting.md`](docs/troubleshooting.md)**:
@@ -99,5 +101,7 @@ Verify repository scripts and layout consistency locally with:
 scripts/verify-layout.sh
 scripts/test-provision-key.sh
 scripts/test-create-key-ui.sh
+scripts/test-ble-watchdog.sh
+scripts/test-update.sh
 sha256sum -c artifacts/SHA256SUMS
 ```

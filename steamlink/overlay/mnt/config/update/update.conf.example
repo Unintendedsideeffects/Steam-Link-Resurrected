@@ -1,0 +1,14 @@
+# Device-local updater configuration.
+# Copy to /mnt/config/update/update.conf to override defaults.
+# This file is never overwritten by updates.
+
+# Set to 0 to disable automatic update checks and applies.
+# Manual status, rollback, and boot recovery remain active.
+ENABLED=1
+
+# Base HTTPS URL where manifest.txt, manifest.txt.sig, and release tarballs live.
+BASE_URL=https://github.com/Unintendedsideeffects/Steam-Link-Resurrected/releases/latest/download
+
+# Hours to wait after a release's published timestamp before applying it.
+# Keep 0 on a canary unit and set e.g. 24 or 48 on fleet units.
+DELAY_HOURS=0

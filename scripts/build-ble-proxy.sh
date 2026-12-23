@@ -61,6 +61,7 @@ git -C "$SRC" apply "$ROOT/patches/esphome-linux-2026.7.3.patch"
 
 git -C "$SRC" apply "$ROOT/patches/esphome-linux-scan-command-race.patch"
 git -C "$SRC" apply "$ROOT/patches/esphome-linux-lock-scope.patch"
+git -C "$SRC" apply "$ROOT/patches/esphome-linux-scan-duty.patch"
 
 # NimBLE: the upstream helper builds this library inside the atbm tree.
 ATBM="$SRC/nimble/atbm-wifi"
