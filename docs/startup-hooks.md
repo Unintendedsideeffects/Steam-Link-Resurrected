@@ -68,3 +68,6 @@ Supervisor for [`/mnt/config/ble-proxy/esphome-linux`](../steamlink/overlay/mnt/
 
 ### `S99vhusbd.sh`
 Launches the Steam Link's stock bundled VirtualHere server binary at `/home/steam/bin/vhusbdarmsl` with `-b` (background daemon mode). Supervises and rotates its log `/mnt/config/log/vhusbd.log` at 10 MB.
+
+### Turning Valve's Steam software off
+`/mnt/config/bin/steam-ui on|off|status` stops or starts Steam's UI without touching the BLE proxy, USB sharing, Wi-Fi or SSH. "Off" is kept across reboots by `/mnt/config/system/steam_disabled.txt`: `S99steam` then loads the drivers and graphics server but not the Steam power manager. Useful on units that only bridge USB and Bluetooth, because Steam's own Bluetooth pairing can decide the adapter is stuck and reboot the box.

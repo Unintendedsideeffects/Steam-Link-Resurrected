@@ -23,5 +23,11 @@ if [ ! -f "$MARKER" ]; then
     sync
 fi
 
-# Preserve the stock Steam Link UI startup.
-/home/steam/rc.local
+# Preserve the stock Steam Link UI startup, unless steam-ui turned it off. Then
+# still load the drivers and graphics server, so it can be turned on live.
+if [ -f /mnt/config/system/steam_disabled.txt ]; then
+    sed '/powermanager\.sh/d' /home/steam/rc.local >/tmp/rc.local.nosteam
+    sh /tmp/rc.local.nosteam
+else
+    /home/steam/rc.local
+fi

@@ -1,0 +1,38 @@
+#!/bin/sh
+# steam-ui on|off|status: control Valve's Steam software on the Steam Link.
+# The choice survives reboots (S99steam reads the same flag). The BLE proxy,
+# USB sharing, Wi-Fi and SSH are separate programs and keep running either way.
+FLAG=/mnt/config/system/steam_disabled.txt
+LOG=/mnt/scratch/log/S99steam
+
+script_pids() { ps w | grep -E '/bin/sh .*(powermanage[r]\.sh|shel[l]\.sh)' | awk '{print $1}'; }
+running() { pidof shell >/dev/null; }
+
+case "$1" in
+off)
+    echo "disabled" >"$FLAG"; sync
+    # Supervisors first, or they start the programs again.
+    for pid in $(script_pids); do kill "$pid" 2>/dev/null; done
+    killall powermanager streaming_client shell 2>/dev/null
+    i=0; while running && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done
+    running && killall -9 shell 2>/dev/null
+    rm -f /var/run/app_run.pid
+    ;;
+on)
+    rm -f "$FLAG"; sync
+    if [ -z "$(script_pids | head -n 1)" ]; then
+        cd /home/steam || exit 1
+        export PATH=$PWD/bin:$PATH LD_LIBRARY_PATH=$PWD/lib LIBASOUND_THREAD_SAFE=0
+        export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+        setsid ./bin/powermanager.sh >>"$LOG" 2>&1 </dev/null &
+    fi
+    i=0; while ! running && [ $i -lt 15 ]; do sleep 1; i=$((i + 1)); done
+    ;;
+status) ;;
+*) echo "usage: steam-ui on|off|status" >&2; exit 2 ;;
+esac
+
+[ -f "$FLAG" ] && enabled=0 || enabled=1
+running && up=1 || up=0
+echo "running=$up enabled=$enabled"
+[ "$1" = status ] || [ "$up" = "$enabled" ]
