@@ -81,6 +81,8 @@ The script applies patch sets from the [`patches/`](../patches/) directory:
 - `esphome-linux-gatt-scan-coordination.patch`: Scanning pause during GATT connect to prevent BlueZ command contention.
 - `esphome-linux-gatt-timeout.patch`: GATT operation timeouts.
 - `esphome-linux-2026.7.3.patch`: API compatibility adjustments.
+- `esphome-linux-lock-scope.patch`: No global lock held while joining a connection thread, serialised scanner start/stop, automatic scan retry, client slot freed only after plugin cleanup, send timeout.
+- `libblepp-nonblocking-read.patch`, `bluez-hci-nonblocking-read.patch`: HCI reads never block when another reader took the event.
 - `libblepp-static.patch`: Static library build configurations for libblepp.
 - `libblepp-address-type.patch` & `libblepp-address-type-getadv.patch`: Address type propagation.
 

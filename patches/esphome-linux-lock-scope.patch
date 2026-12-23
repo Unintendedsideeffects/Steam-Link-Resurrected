@@ -1,0 +1,294 @@
+diff --git a/plugins/bluetooth_proxy/ble_scanner.cpp b/plugins/bluetooth_proxy/ble_scanner.cpp
+index c2ce21b..d02a3cb 100644
+--- a/plugins/bluetooth_proxy/ble_scanner.cpp
++++ b/plugins/bluetooth_proxy/ble_scanner.cpp
+@@ -28,6 +28,7 @@ struct ble_scanner {
+     bool running;
+     pthread_t event_thread;
+     std::atomic<bool> stop_requested;
++    std::atomic<bool> loop_ended{false};  /* event thread exited on its own */
+ };
+ 
+ /* -----------------------------------------------------------------
+@@ -128,6 +129,7 @@ static void *event_loop_thread(void *arg) {
+         fprintf(stderr, LOG_PREFIX "Scanner error: %s\n", e.what());
+     }
+ 
++    scanner->loop_ended = true;
+     printf(LOG_PREFIX "Event loop stopped\n");
+     return NULL;
+ }
+@@ -225,6 +227,7 @@ int ble_scanner_start(ble_scanner_t *scanner) {
+     }
+ 
+     /* Start event loop thread */
++    scanner->loop_ended = false;
+     scanner->running = true;
+     if (pthread_create(&scanner->event_thread, NULL, event_loop_thread, scanner) != 0) {
+         fprintf(stderr, LOG_PREFIX "Failed to create event thread\n");
+@@ -269,7 +272,7 @@ int ble_scanner_stop(ble_scanner_t *scanner) {
+ }
+ 
+ bool ble_scanner_is_running(ble_scanner_t *scanner) {
+-    return scanner && scanner->running;
++    return scanner && scanner->running && !scanner->loop_ended;
+ }
+ 
+ void ble_scanner_free(ble_scanner_t *scanner) {
+diff --git a/plugins/bluetooth_proxy/bluetooth_proxy_plugin.c b/plugins/bluetooth_proxy/bluetooth_proxy_plugin.c
+index c7b57d4..8dde969 100644
+--- a/plugins/bluetooth_proxy/bluetooth_proxy_plugin.c
++++ b/plugins/bluetooth_proxy/bluetooth_proxy_plugin.c
+@@ -51,6 +51,10 @@ typedef struct {
+     bool ble_scanning_enabled;
+ } bluetooth_proxy_state_t;
+ 
++#define SCAN_RETRY_SECONDS 15
++
++static pthread_mutex_t scan_mutex = PTHREAD_MUTEX_INITIALIZER;
++
+ /**
+  * Convert MAC address to uint64 (big-endian)
+  */
+@@ -100,6 +104,22 @@ static void flush_ble_batch(bluetooth_proxy_state_t *state, esphome_plugin_conte
+     pthread_mutex_unlock(&state->batch_mutex);
+ }
+ 
++/**
++ * Restart scanning when clients want it but a start failed or the event
++ * thread died (for example after the adapter was reset).
++ */
++static void ensure_scanning(bluetooth_proxy_state_t *state) {
++    pthread_mutex_lock(&scan_mutex);
++    if (state->scanner && state->ble_scanning_enabled && state->subscriber_count > 0 &&
++        state->gatt_pause_count == 0 && !ble_scanner_is_running(state->scanner)) {
++        ble_scanner_stop(state->scanner);
++        state->subscribed = ble_scanner_start(state->scanner) == 0;
++        fprintf(stderr, "[bluetooth_proxy] scanner restart %s\n",
++                state->subscribed ? "ok" : "failed, will retry");
++    }
++    pthread_mutex_unlock(&scan_mutex);
++}
++
+ /**
+  * Batch flush thread - periodically flushes BLE advertisements
+  */
+@@ -110,7 +130,15 @@ static void *flush_thread_func(void *arg) {
+     const int sleep_interval_ms = 10;
+     int sleep_count = 0;
+ 
++    time_t next_scan_check = 0;
++    struct timespec check;
++
+     while (state->flush_thread_running) {
++        clock_gettime(CLOCK_MONOTONIC, &check);
++        if (check.tv_sec >= next_scan_check) {
++            next_scan_check = check.tv_sec + SCAN_RETRY_SECONDS;
++            ensure_scanning(state);
++        }
+         usleep(sleep_interval_ms * 1000);
+         sleep_count++;
+ 
+@@ -204,7 +232,7 @@ static void report_ble_scanning_switch_state(esphome_plugin_context_t *ctx, bool
+ /**
+  * Start BLE scanning (internal helper)
+  */
+-static int start_ble_scanning(bluetooth_proxy_state_t *state, int client_id) {
++static int start_ble_scanning_locked(bluetooth_proxy_state_t *state, int client_id) {
+     if (!state || !state->scanner) {
+         return -1;
+     }
+@@ -217,12 +245,13 @@ static int start_ble_scanning(bluetooth_proxy_state_t *state, int client_id) {
+         return 0;  /* Already scanning */
+     }
+ 
+-    if (state->subscriber_count == 0) {
++    if (state->subscriber_count == 0 && state->gatt_pause_count == 0) {
+         if (ble_scanner_start(state->scanner) < 0) {
+-            fprintf(stderr, "[bluetooth_proxy] Failed to start BLE scanning\n");
+-            return -1;
++            /* Keep the subscription: the flush thread retries the scanner. */
++            fprintf(stderr, "[bluetooth_proxy] Failed to start BLE scanning, will retry\n");
++        } else {
++            state->subscribed = true;
+         }
+-        state->subscribed = true;
+     }
+ 
+     state->client_subscribed[client_id] = true;
+@@ -234,7 +263,7 @@ static int start_ble_scanning(bluetooth_proxy_state_t *state, int client_id) {
+ /**
+  * Stop BLE scanning (internal helper)
+  */
+-static int stop_ble_scanning(bluetooth_proxy_state_t *state, int client_id) {
++static int stop_ble_scanning_locked(bluetooth_proxy_state_t *state, int client_id) {
+     if (!state || !state->scanner) {
+         return 0;
+     }
+@@ -258,9 +287,22 @@ static int stop_ble_scanning(bluetooth_proxy_state_t *state, int client_id) {
+     return 0;
+ }
+ 
+-void bluetooth_proxy_pause_scanning(esphome_plugin_context_t *ctx) {
+-    bluetooth_proxy_state_t *state = (bluetooth_proxy_state_t *)ctx->plugin_data;
+-    if (!state) return;
++/* API client threads and GATT threads all start and stop the one scanner. */
++static int start_ble_scanning(bluetooth_proxy_state_t *state, int client_id) {
++    pthread_mutex_lock(&scan_mutex);
++    int result = start_ble_scanning_locked(state, client_id);
++    pthread_mutex_unlock(&scan_mutex);
++    return result;
++}
++
++static int stop_ble_scanning(bluetooth_proxy_state_t *state, int client_id) {
++    pthread_mutex_lock(&scan_mutex);
++    int result = stop_ble_scanning_locked(state, client_id);
++    pthread_mutex_unlock(&scan_mutex);
++    return result;
++}
++
++static void pause_scanning_locked(bluetooth_proxy_state_t *state) {
+     state->gatt_pause_count++;
+     if (state->gatt_pause_count == 1 && state->subscribed) {
+         if (ble_scanner_stop(state->scanner) < 0) {
+@@ -271,9 +313,8 @@ void bluetooth_proxy_pause_scanning(esphome_plugin_context_t *ctx) {
+     }
+ }
+ 
+-void bluetooth_proxy_resume_scanning(esphome_plugin_context_t *ctx) {
+-    bluetooth_proxy_state_t *state = (bluetooth_proxy_state_t *)ctx->plugin_data;
+-    if (!state || state->gatt_pause_count == 0) return;
++static void resume_scanning_locked(bluetooth_proxy_state_t *state) {
++    if (state->gatt_pause_count == 0) return;
+     state->gatt_pause_count--;
+     if (state->gatt_pause_count == 0 && state->subscriber_count > 0 &&
+         !state->subscribed && state->ble_scanning_enabled) {
+@@ -285,6 +326,22 @@ void bluetooth_proxy_resume_scanning(esphome_plugin_context_t *ctx) {
+     }
+ }
+ 
++void bluetooth_proxy_pause_scanning(esphome_plugin_context_t *ctx) {
++    bluetooth_proxy_state_t *state = (bluetooth_proxy_state_t *)ctx->plugin_data;
++    if (!state) return;
++    pthread_mutex_lock(&scan_mutex);
++    pause_scanning_locked(state);
++    pthread_mutex_unlock(&scan_mutex);
++}
++
++void bluetooth_proxy_resume_scanning(esphome_plugin_context_t *ctx) {
++    bluetooth_proxy_state_t *state = (bluetooth_proxy_state_t *)ctx->plugin_data;
++    if (!state) return;
++    pthread_mutex_lock(&scan_mutex);
++    resume_scanning_locked(state);
++    pthread_mutex_unlock(&scan_mutex);
++}
++
+ /**
+  * Configure device info with Bluetooth proxy capabilities
+  */
+diff --git a/plugins/bluetooth_proxy/gatt_proxy.cpp b/plugins/bluetooth_proxy/gatt_proxy.cpp
+index eb75465..69b8370 100644
+--- a/plugins/bluetooth_proxy/gatt_proxy.cpp
++++ b/plugins/bluetooth_proxy/gatt_proxy.cpp
+@@ -801,18 +801,27 @@ public:
+ };
+ 
+ std::mutex managers_mutex;
+-std::map<esphome_plugin_context_t *, std::unique_ptr<Manager>> managers;
++std::map<esphome_plugin_context_t *, std::shared_ptr<Manager>> managers;
++
++/* Take a reference and drop managers_mutex before doing any work: stopping a
++ * connection joins its thread, and holding a process-wide lock across that join
++ * lets one stuck Bluetooth operation block every API client. */
++std::shared_ptr<Manager> find_manager(esphome_plugin_context_t *ctx) {
++    std::lock_guard<std::mutex> lock(managers_mutex);
++    auto it = managers.find(ctx);
++    return it == managers.end() ? nullptr : it->second;
++}
+ 
+ } // namespace
+ 
+ extern "C" int gatt_proxy_init(esphome_plugin_context_t *ctx) {
+     std::lock_guard<std::mutex> lock(managers_mutex);
+-    managers[ctx] = std::unique_ptr<Manager>(new Manager(ctx));
++    managers[ctx] = std::make_shared<Manager>(ctx);
+     return 0;
+ }
+ 
+ extern "C" void gatt_proxy_cleanup(esphome_plugin_context_t *ctx) {
+-    std::unique_ptr<Manager> manager;
++    std::shared_ptr<Manager> manager;
+     {
+         std::lock_guard<std::mutex> lock(managers_mutex);
+         auto it = managers.find(ctx);
+@@ -823,16 +832,13 @@ extern "C" void gatt_proxy_cleanup(esphome_plugin_context_t *ctx) {
+ }
+ 
+ extern "C" void gatt_proxy_client_disconnected(esphome_plugin_context_t *ctx, int client_id) {
+-    std::lock_guard<std::mutex> lock(managers_mutex);
+-    auto it = managers.find(ctx);
+-    if (it != managers.end()) it->second->client_disconnected(client_id);
++    auto manager = find_manager(ctx);
++    if (manager) manager->client_disconnected(client_id);
+ }
+ 
+ extern "C" int gatt_proxy_handle_message(esphome_plugin_context_t *ctx,
+                                            int client_id, uint32_t msg_type,
+                                            const uint8_t *data, size_t len) {
+-    std::lock_guard<std::mutex> lock(managers_mutex);
+-    auto it = managers.find(ctx);
+-    if (it == managers.end()) return -1;
+-    return it->second->handle(client_id, msg_type, data, len);
++    auto manager = find_manager(ctx);
++    return manager ? manager->handle(client_id, msg_type, data, len) : -1;
+ }
+diff --git a/src/esphome_api.c b/src/esphome_api.c
+index 7072da6..2316fdf 100644
+--- a/src/esphome_api.c
++++ b/src/esphome_api.c
+@@ -130,6 +130,9 @@ static void configure_client_socket(int fd) {
+     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
+     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++    /* Broadcasts hold clients_mutex; a client that stops reading must not block them. */
++    struct timeval send_timeout = {5, 0};
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+ }
+ 
+ /* -----------------------------------------------------------------
+@@ -181,11 +184,14 @@ static int send_message(client_connection_t *client, uint16_t msg_type,
+ 
+     if (sent < 0) {
+         fprintf(stderr, LOG_PREFIX "Send failed: %s\n", strerror(errno));
++        shutdown(client->fd, SHUT_RDWR);
+         return -1;
+     }
+ 
+     if ((size_t)sent != frame_len) {
+-        fprintf(stderr, LOG_PREFIX "Partial send: %zd/%zu\n", sent, frame_len);
++        /* The peer can no longer find frame boundaries; drop it so it reconnects. */
++        fprintf(stderr, LOG_PREFIX "Partial send: %zd/%zu, closing client\n", sent, frame_len);
++        shutdown(client->fd, SHUT_RDWR);
+         return -1;
+     }
+ 
+@@ -564,12 +570,18 @@ static void *client_thread_func(void *arg) {
+     /* Cleanup client */
+     pthread_mutex_lock(&server->clients_mutex);
+     client_close(client);
++    pthread_mutex_unlock(&server->clients_mutex);
++
++    /* Finish plugin cleanup before the slot can be reused: it is keyed by
++     * client_id and would otherwise tear down the next client's state. */
++    esphome_plugin_client_disconnected_all(server, &server->config, client_id);
++
++    pthread_mutex_lock(&server->clients_mutex);
+     client->thread_running = false;
+     if (server->active_clients > 0) {
+         server->active_clients--;
+     }
+     pthread_mutex_unlock(&server->clients_mutex);
+-    esphome_plugin_client_disconnected_all(server, &server->config, client_id);
+ 
+     return NULL;
+ }

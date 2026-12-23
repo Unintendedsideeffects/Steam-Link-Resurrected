@@ -1,0 +1,16 @@
+diff --git a/lib/hci.c b/lib/hci.c
+index 937e65d..98e602d 100644
+--- a/lib/hci.c
++++ b/lib/hci.c
+@@ -1176,7 +1176,10 @@ int hci_send_req(int dd, struct hci_request *r, int to)
+ 
+ 		}
+ 
+-		while ((len = read(dd, buf, sizeof(buf))) < 0) {
++		/* Never block here: another reader of this socket may have taken
++		 * the event between poll() and the read. Retry through poll(). */
++		len = recv(dd, buf, sizeof(buf), MSG_DONTWAIT);
++		if (len < 0) {
+ 			if (errno == EAGAIN || errno == EINTR)
+ 				continue;
+ 			goto failed;

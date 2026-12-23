@@ -1,0 +1,18 @@
+diff --git a/src/bluez_client_transport.cc b/src/bluez_client_transport.cc
+index 078b476..c0d5c80 100644
+--- a/src/bluez_client_transport.cc
++++ b/src/bluez_client_transport.cc
+@@ -364,9 +364,12 @@ int BlueZClientTransport::read_hci_events(std::vector<AdvertisementData>& ads, i
+ 
+ 	// Read HCI event
+ 	uint8_t buf[HCI_MAX_EVENT_SIZE];
+-	ssize_t len = read(hci_fd_, buf, sizeof(buf));
++	ssize_t len = recv(hci_fd_, buf, sizeof(buf), MSG_DONTWAIT);
+ 
+ 	if (len < 0) {
++		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
++			return 0;  // Another reader took the event after select().
++		}
+ 		LOG(Error, "read() failed: " << strerror(errno));
+ 		return -1;
+ 	}

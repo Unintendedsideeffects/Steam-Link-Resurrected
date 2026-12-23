@@ -36,22 +36,50 @@ proxy_is_healthy() {
     return 1
 }
 
-log_rotation_worker() {
-    # Recover new explicit scan failures; quiet BLE traffic is not a fault.
-    PREV_FAILURES=$(grep -c -E 'Failed to start BLE scanner|Failed to resume BLE scanning after GATT' "$LOG" 2>/dev/null || true)
-    : "${PREV_FAILURES:=0}"
+# Ask the proxy for its hello and its Bluetooth slot count. The second answer
+# goes through the Bluetooth plugin, so a jammed plugin fails this check even
+# though the process is alive and the port still accepts connections.
+api_answers() {
+    (printf '\000\000\001\000\000\120'; sleep 2) |
+        timeout -t 8 nc -w 3 127.0.0.1 6053 2>/dev/null |
+        hexdump -v -e '1/1 "%02x"' | grep -q '^00..02.*00..5108'
+}
+
+scan_failures() {
+    COUNT=$(grep -c -E 'Failed to start BLE scanner|scanner restart failed' "$LOG" 2>/dev/null || true)
+    echo "${COUNT:-0}"
+}
+
+restart_proxy() {
+    echo "$(date): watchdog: $1; restarting BLE proxy" >>"$LOG"
+    # SIGKILL: a jammed proxy cannot finish a clean shutdown.
+    for STUCK_PID in $(pidof esphome-linux 2>/dev/null); do
+        kill -9 "$STUCK_PID" 2>/dev/null || true
+    done
+    sleep 30
+}
+
+maintenance_worker() {
+    PREV_FAILURES=$(scan_failures)
+    MISSED=0
     while true; do
-        sleep 10
-        FAILURES=$(grep -c -E 'Failed to start BLE scanner|Failed to resume BLE scanning after GATT' "$LOG" 2>/dev/null || true)
-        : "${FAILURES:=0}"
-        if [ "$FAILURES" -gt "$PREV_FAILURES" ]; then
-            echo "$(date): scanner watchdog detected new scan failure; restarting BLE proxy" >>"$LOG"
-            for SCAN_PID in $(pidof esphome-linux 2>/dev/null); do
-                kill "$SCAN_PID" 2>/dev/null || true
-            done
-            sleep 30
+        sleep 60
+
+        if api_answers; then
+            MISSED=0
+        else
+            MISSED=$((MISSED + 1))
         fi
-        PREV_FAILURES=$FAILURES
+        # The proxy retries a failed scan itself every 15 s. Only step in, and
+        # so reset the adapter, when a whole minute of retries did not help.
+        FAILURES=$(scan_failures)
+        if [ "$MISSED" -ge 3 ]; then
+            restart_proxy "no API answer in 3 checks"
+            MISSED=0
+        elif [ $((FAILURES - PREV_FAILURES)) -ge 6 ]; then
+            restart_proxy "scanning keeps failing"
+        fi
+        PREV_FAILURES=$(scan_failures)
 
         # The proxy keeps the log file open, so rotate with copy-truncate
         # instead of rename; this preserves the writer's file descriptor.
@@ -93,7 +121,7 @@ if [ -f "$MAINTENANCE_PIDFILE" ]; then
 fi
 
 if [ ! -f "$MAINTENANCE_PIDFILE" ]; then
-    log_rotation_worker >>"$LOG" 2>&1 &
+    maintenance_worker >>"$LOG" 2>&1 &
     echo $! >"$MAINTENANCE_PIDFILE"
 fi
 

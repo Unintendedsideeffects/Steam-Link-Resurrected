@@ -64,6 +64,7 @@ Supervisor for [`/mnt/config/ble-proxy/esphome-linux`](../steamlink/overlay/mnt/
 - **Environment export**: Reads `LOG_LEVEL`, `BLE_PROXY_VERBOSE`, and `ESPHOME_API_VERBOSE` from `/mnt/config/ble-proxy/ble-proxy.conf` (or `.conf.example`) and exports them.
 - **HCI adapter reset**: Toggles `hciconfig hci0 down` and `hciconfig hci0 up` before each launch to prevent "Command Disallowed" errors from stuck adapter states.
 - **Maintenance tasks**: Runs a background log rotator that performs copy-truncate on `/mnt/config/log/steamlink-ble-proxy.log` when it exceeds 10 MB. Also spawns a 24-hour cleanup worker that removes old binary backup artifacts (`/mnt/config/ble-proxy/esphome-linux.before-project-metadata-fix-20260722`) once the proxy has been consistently healthy.
+- **Watchdog**: Every 60 s asks the API for its hello and Bluetooth slot count. Restarts the proxy after 3 missed answers, or when a full minute of the proxy's own scan retries failed.
 
 ### `S99vhusbd.sh`
 Launches the Steam Link's stock bundled VirtualHere server binary at `/home/steam/bin/vhusbdarmsl` with `-b` (background daemon mode). Supervises and rotates its log `/mnt/config/log/vhusbd.log` at 10 MB.

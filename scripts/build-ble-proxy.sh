@@ -60,6 +60,7 @@ git -C "$SRC" apply "$ROOT/patches/esphome-linux-gatt-timeout.patch"
 git -C "$SRC" apply "$ROOT/patches/esphome-linux-2026.7.3.patch"
 
 git -C "$SRC" apply "$ROOT/patches/esphome-linux-scan-command-race.patch"
+git -C "$SRC" apply "$ROOT/patches/esphome-linux-lock-scope.patch"
 
 # NimBLE: the upstream helper builds this library inside the atbm tree.
 ATBM="$SRC/nimble/atbm-wifi"
@@ -75,6 +76,7 @@ cp "$ATBM/libnimble.a" "$SRC/nimble/out/lib/libnimble.a"
 # building bluetoothd and produces both headers and a static archive.
 BLUEZ="$SRC/bluez/bluez-$BLUEZ_TAG"
 clone_at "$BLUEZ_REPO" "$BLUEZ_TAG" "$BLUEZ"
+git -C "$BLUEZ" apply "$ROOT/patches/bluez-hci-nonblocking-read.patch"
 cp "$SRC/bluez/Makefile" "$BLUEZ/Makefile"
 make -C "$BLUEZ" static CC="$CC"
 mkdir -p "$SRC/bluez/out/lib" "$SRC/bluez/out/include/bluetooth"
@@ -89,6 +91,7 @@ git -C "$LIBBLE" apply "$ROOT/patches/libblepp-static.patch"
 git -C "$LIBBLE" apply "$ROOT/patches/libblepp-address-type.patch"
 git -C "$LIBBLE" apply "$ROOT/patches/libblepp-address-type-getadv.patch"
 git -C "$LIBBLE" apply "$ROOT/patches/libblepp-scan-state.patch"
+git -C "$LIBBLE" apply "$ROOT/patches/libblepp-nonblocking-read.patch"
 cmake -S "$LIBBLE" -B "$LIBBLE/build-arm-static" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_SYSTEM_NAME=Linux \

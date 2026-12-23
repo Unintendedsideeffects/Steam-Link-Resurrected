@@ -1,0 +1,14 @@
+[Unit]
+Description=External health recorder for a Steam Link
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/steamlink-diagnostics
+ExecStart=/usr/local/sbin/steamlink-diagnostics
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
