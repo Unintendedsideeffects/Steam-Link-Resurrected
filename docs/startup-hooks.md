@@ -56,7 +56,9 @@ Designed for units whose sole network link is Wi-Fi. It queries ConnMan and rout
    - Triggers SDIO bus rescan: `echo 1 > /sys/devices/soc.0/f7ab0000.sdhci/mmc_host/mmc0/rescan`
    - Reruns `/etc/init.d/start_wifi.sh` and `/etc/init.d/wpa_supplicant.sh`
    - Restarts `connmand` and reconnects to the service.
-4. **Level 4 (24 failures / 6 min)**: Reboots the device via `/etc/init.d/reboot.sh`. Reboots are strictly rate-limited to at most once per 3600 seconds (1 hour) recorded in `/mnt/config/log/wifi-watchdog.lastreboot`.
+4. **Level 4 (24 failures / 6 min)**: Reboots the device via `/etc/init.d/reboot.sh`, but only once it has been up for an hour. Uptime is used because the date restarts at 1970 without a network. The ladder then starts over, so it never goes quiet during a long outage.
+
+If no Wi-Fi uplink appears within 5 minutes of startup (a router that is slow to return after a power cut), the ladder is armed anyway. Only a wired box stands down. `scripts/test-wifi-watchdog.sh` simulates these outages.
 
 All state transitions are logged to `/mnt/config/log/wifi-watchdog.log`.
 

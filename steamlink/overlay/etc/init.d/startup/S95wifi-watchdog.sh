@@ -18,14 +18,13 @@ CONF=/mnt/config/setup/setup.conf
 LOG=/mnt/config/log/wifi-watchdog.log
 STATE=/mnt/config/log/wifi-watchdog.state
 PIDFILE=/var/run/wifi-watchdog.pid
-REBOOT_STAMP=/mnt/config/log/wifi-watchdog.lastreboot
 
 INTERVAL=15
 # consecutive failed checks before each escalation rung (x15s)
 L1_AT=4     # 1 min  - ask connman to reconnect
 L2_AT=8     # 2 min  - restart connmand
 L3_AT=14    # 3.5min - reload the whole wifi stack
-L4_AT=24    # 6 min  - reboot (rate limited)
+L4_AT=24    # 6 min  - reboot, once the box has been up for an hour; then start over
 
 # single instance
 if [ -f $PIDFILE ] && kill -0 $(cat $PIDFILE) 2>/dev/null; then exit 0; fi
@@ -45,8 +44,9 @@ iface_ip()   { ifconfig "$1" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\
 # these can be detected yet. Deciding immediately would make the watchdog exit
 # at every boot -- exactly when it is most needed -- so wait for the uplink to
 # appear first. Poll rather than sleep a fixed time: a healthy box is armed in
-# seconds, and a box that never associates still gives up rather than arming an
-# escalation ladder it cannot reason about.
+# seconds. If nothing appears, only a wired box may stand down: after a power cut
+# the router can take longer than this to return, and giving up then leaves the
+# box off the network until someone power-cycles it.
 SETTLE_TIMEOUT=300
 SETTLE_STEP=5
 
@@ -60,6 +60,10 @@ resolve() {
 	return 0
 }
 
+wired() {
+	case "$(detect_up)" in eth*) return 0 ;; esac
+	[ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ]
+}
 
 diag() {
 	ap=$(iwconfig $UP 2>/dev/null | sed -n 's/.*Access Point: *//p' | tr -d ' ')
@@ -70,7 +74,7 @@ diag() {
 
 healthy() {
 	# Any address on the uplink, not a pinned one: a DHCP change is not an outage.
-	[ -n "$(iface_ip $UP)" ] || return 1
+	[ -n "$GW" ] && [ -n "$(iface_ip $UP)" ] || return 1
 	# two chances: a single lost frame on wifi is not an outage
 	ping -c1 -W2 $GW >/dev/null 2>&1 && return 0
 	ping -c1 -W2 $GW >/dev/null 2>&1 && return 0
@@ -105,16 +109,13 @@ recover_l3() {
 }
 
 recover_l4() {
-	now=$(date +%s)
-	last=0
-	[ -f $REBOOT_STAMP ] && last=$(cat $REBOOT_STAMP 2>/dev/null)
-	[ -z "$last" ] && last=0
-	if [ $((now - last)) -lt 3600 ]; then
-		log "L4: reboot suppressed, last watchdog reboot was $((now - last))s ago"
+	# Uptime, not the date: without a network the clock restarts at 1970.
+	up=$(cut -d. -f1 /proc/uptime)
+	if [ "$up" -lt 3600 ]; then
+		log "L4: up for only ${up}s, not rebooting; starting over"
 		return
 	fi
 	log "L4: rebooting as last resort -- $(diag)"
-	echo $now > $REBOOT_STAMP
 	sync
 	/etc/init.d/reboot.sh
 }
@@ -123,12 +124,13 @@ recover_l4() {
 	waited=0
 	until resolve; do
 		if [ $waited -ge $SETTLE_TIMEOUT ]; then
-			# No wifi uplink after the settle window. Either this box is wired or
-			# the radio never came up; in both cases arming the ladder would be
-			# guessing, and rung 4 reboots. Stay inert -- but say so, because a
-			# silent exit here is indistinguishable from a watchdog that is running.
-			log "inert: no wifi uplink after ${SETTLE_TIMEOUT}s (svc=${SVC:-none} uplink=${UP:-none} gw=${GW:-none}); not arming"
-			exit 0
+			if wired; then
+				log "inert: uplink is wired, not arming"
+				exit 0
+			fi
+			UP=mlan0
+			log "no wifi uplink after ${SETTLE_TIMEOUT}s, arming anyway -- $(diag)"
+			break
 		fi
 		sleep $SETTLE_STEP
 		waited=$((waited + SETTLE_STEP))
@@ -137,6 +139,8 @@ recover_l4() {
 log "watchdog started (interval ${INTERVAL}s, uplink=$UP gw=$GW)"
 fails=0
 while true; do
+	# Learn whatever was missing at startup, or changed since.
+	if [ $fails -gt 0 ] || [ -z "$SVC" ] || [ -z "$GW" ]; then resolve || UP=${UP:-mlan0}; fi
 	if healthy; then
 		if [ $fails -gt 0 ]; then
 			log "RECOVERED after $fails failed checks -- $(diag)"
@@ -151,7 +155,7 @@ while true; do
 			$L1_AT) recover_l1 ;;
 			$L2_AT) recover_l2 ;;
 			$L3_AT) recover_l3 ;;
-			$L4_AT) recover_l4 ;;
+			$L4_AT) recover_l4; fails=0 ;;
 		esac
 	fi
 	sleep $INTERVAL

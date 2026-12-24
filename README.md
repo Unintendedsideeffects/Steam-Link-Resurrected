@@ -102,6 +102,7 @@ scripts/verify-layout.sh
 scripts/test-provision-key.sh
 scripts/test-create-key-ui.sh
 scripts/test-ble-watchdog.sh
+scripts/test-wifi-watchdog.sh
 scripts/test-update.sh
 sha256sum -c artifacts/SHA256SUMS
 ```
