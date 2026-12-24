@@ -29,6 +29,9 @@ fi
 if [ -f /mnt/config/system/steam_disabled.txt ]; then
     sed '/powermanager\.sh/d' /home/steam/rc.local >/tmp/rc.local.nosteam
     sh /tmp/rc.local.nosteam
+    # Every start raises this counter and only Valve's UI clears it. Left alone,
+    # a box with Steam off ends up factory-reset by the bootloader.
+    ( sleep 60; fts-set steamlink.crashcounter 0; sync ) </dev/null >/dev/null 2>&1 &
 else
     /home/steam/rc.local
 fi

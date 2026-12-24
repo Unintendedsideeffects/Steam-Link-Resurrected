@@ -45,6 +45,9 @@ Used for recovery on unattended devices. If `/mnt/config/system/enable_lan_facto
 ### `S04steamlink-setup.sh`
 Provides a temporary browser configuration environment. It restores Wi-Fi credentials from `/mnt/config/setup/steamlinkhome.config` to `/var/lib/connman/` if present. If no external network address is detected on any interface (excluding loopback and `uap0`), it configures `uap0` with `192.168.42.1`, runs `connmanctl tether wifi on "$SETUP_SSID" "$SETUP_PASSWORD"`, generates a random CSRF token in `/var/run/steamlink-setup.csrf`, creates an HTTP Basic authentication file `/mnt/config/setup/httpd.conf` with user `admin` and password `WEB_SECRET`, and launches BusyBox `httpd`. A background loop polls network status every 10 seconds; once a non-link-local IP is acquired or when `/mnt/config/setup/disable-setup-web.txt` is created, it calls `stop-web.sh`.
 
+### `S99steam`
+With Steam turned off (`steam-ui off`), it also sets `steamlink.crashcounter` back to 0 one minute after startup. Every start raises that counter and only Valve's UI clears it, so without this a box that runs with Steam off can end up factory-reset by the bootloader.
+
 ### `S95wifi-watchdog.sh`
 Designed for units whose sole network link is Wi-Fi. It queries ConnMan and routing tables to determine the default gateway (`GW`), interface (`UP`), and service (`SVC`). Every 15 seconds, it pings the default gateway. If health checks fail consecutively, it steps through an escalation ladder:
 1. **Level 1 (4 failures / 1 min)**: Runs `connmanctl connect $SVC`.
